@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "captured_at": "2026-12-05",
+  "sources": {
+    "ergo_mxfp4": {
+      "kind": "huggingface",
+      "repository": "Amazon-FMR/Ergo",
+      "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+      "size_gib": 583.10,
+      "role": "Official Amazon Ergo 1.1T MoE native MXFP4 checkpoint"
+    },
+    "ergo_bf16": {
+      "kind": "huggingface",
+      "repository": "Amazon-FMR/Ergo-bf16",
+      "revision": "173c7520f36aca27fd694aeb5835c42b1a182827",
+      "role": "Official BF16 reference source for held-out KL evaluation and custom sub-3-bit EXL3 quantization"
+    },
+    "ergo_dspark": {
+      "kind": "huggingface",
+      "repository": "Amazon-FMR/Ergo-dspark",
+      "revision": "dd6ea892381880c614a3b6167efb37ebd6dc781f",
+      "size_gib": 6.03,
+      "role": "Official 3.24B DSpark speculative draft model (block_size=8, markov_rank=256)"
+    },
+    "ergo_exl3_308": {
+      "kind": "huggingface",
+      "repository": "HawkBearPig/Ergo-EXL3-3.08bpw",
+      "revision": "dc4d327fa188",
+      "size_gib": 405.19,
+      "role": "Community 3.08 bpw EXL3 checkpoint for immediate 100%-resident 4x Spark bring-up"
+    },
+    "ergo_exl3_mia_250": {
+      "kind": "huggingface",
+      "repository": "Mia-AiLab/Ergo-1.1T-EXL3-4x-DGX-Sparks",
+      "revision": "0e4091a28801dc0104575e5977dc5f2c6e43b809",
+      "size_gib": 363.25,
+      "role": "Routed-experts-only EXL3 checkpoint with MCG, 2-bit up projections, and 3-bit down projections"
+    },
+    "ergo_dspark_exl3_4bit": {
+      "kind": "huggingface",
+      "repository": "HawkBearPig/Ergo-dspark-EXL3-4bit",
+      "revision": "cd22e0722976",
+      "size_gib": 1.77,
+      "role": "Quantized 4-bit EXL3 DSpark draft model"
+    },
+    "ergo_tfq_balanced": {
+      "kind": "huggingface",
+      "repository": "TensorFold/Ergo-TFQ-Balanced",
+      "revision": "5f5c2407821daff6093159dcb52398fde43006f6",
+      "size_gib": 426.40,
+      "role": "TensorFold balanced 3.00 bpw TFQ checkpoint for backend comparison"
+    },
+    "sparknet": {
+      "kind": "git",
+      "upstream": "https://github.com/christopherowen/dgx-spark-networking",
+      "tracking_ref": "refs/tags/v0.6.0",
+      "revision": "b01f350d061a6434c2186df73fa568ab4a9e4aa0",
+      "role": "One-shot switchless RoCE ring4 collectives for 4x DGX Spark"
+    },
+    "tilelang": {
+      "kind": "git",
+      "upstream": "https://github.com/tile-ai/tilelang.git",
+      "revision": "2123e412ce2217b324c50c4ec967213906456ac5",
+      "role": "SM121 TileLang compiler for Ergo MXFP4 and EXL3 trellis dequant-GEMM kernels"
+    },
+    "exllamav3_vcruz": {
+      "kind": "git",
+      "upstream": "https://github.com/vcruz305/exllamav3.git",
+      "revision": "105936553aaa3d108fe144a3d4eea1e3286bb775",
+      "license": "MIT",
+      "role": "EXL3 CUDA trellis kernels (K=2..6, exl3_moe_mixedk, SM121 CUDA graphs) for serving ergoq-1 on vLLM"
+    },
+    "vllm_ergo_base": {
+      "kind": "oci",
+      "upstream": "docker.io/vllm/vllm-openai",
+      "tag": "amazon-fmr-ergo",
+      "arm64_digest": "sha256:76fa1e0c83d260a2c2590af53b7a699037bc1f7c2bbcc34f12a6707aabad16bc",
+      "role": "Official arm64 vLLM runtime with native ErgoForCausalLM, DSparkDraftModel, and ergo tool/reasoning parsers"
+    },
+    "dgpp": {
+      "kind": "github-release",
+      "upstream": "https://github.com/HawkBearPig/dgpp",
+      "tag": "v0.3.3",
+      "asset": "dgpp-0.3.3+g129b118b26db.tar.zst",
+      "license": "Apache-2.0",
+      "role": "Prebuilt native GB10 C++/CUDA EXL3 + RoCE + DSpark server for immediate 4x Spark Ergo bring-up on stock 4 KiB kernel"
+    },
+    "exl3_fast_quant": {
+      "kind": "git",
+      "upstream": "https://github.com/MiaAI-Lab/exl3-fast-quant.git",
+      "tracking_ref": "refs/heads/main",
+      "role": "Bit-exact CUDA trellis quantizer acceleration for future custom 2.5 bpw Ergo builds"
+    },
+    "cuda_toolkit": {
+      "kind": "deb",
+      "version": "13.5.37",
+      "role": "SM121 CUDA toolchain for NVIDIA DGX Spark GB10"
+    }
+  }
+}

@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "ssh_user": "ubuntu",
+  "management_ifname": "enP7s7",
+  "topology": "ring4",
+  "nodes": [
+    {
+      "name": "dgx1",
+      "rank": 0,
+      "management_ip": "192.0.2.71",
+      "head": true,
+      "roce_peer_hcas": {
+        "1": ["rocep1s0f0", "roceP2p1s0f0"],
+        "3": ["rocep1s0f1", "roceP2p1s0f1"]
+      },
+      "roce_subnets": {
+        "rocep1s0f0": "198.18.0.0/24",
+        "roceP2p1s0f0": "198.18.1.0/24",
+        "rocep1s0f1": "198.18.6.0/24",
+        "roceP2p1s0f1": "198.18.7.0/24"
+      }
+    },
+    {
+      "name": "dgx2",
+      "rank": 1,
+      "management_ip": "192.0.2.72",
+      "head": false,
+      "roce_peer_hcas": {
+        "2": ["rocep1s0f0", "roceP2p1s0f0"],
+        "0": ["rocep1s0f1", "roceP2p1s0f1"]
+      },
+      "roce_subnets": {
+        "rocep1s0f0": "198.18.2.0/24",
+        "roceP2p1s0f0": "198.18.3.0/24",
+        "rocep1s0f1": "198.18.0.0/24",
+        "roceP2p1s0f1": "198.18.1.0/24"
+      }
+    },
+    {
+      "name": "dgx3",
+      "rank": 2,
+      "management_ip": "192.0.2.73",
+      "head": false,
+      "roce_peer_hcas": {
+        "3": ["rocep1s0f0", "roceP2p1s0f0"],
+        "1": ["rocep1s0f1", "roceP2p1s0f1"]
+      },
+      "roce_subnets": {
+        "rocep1s0f0": "198.18.4.0/24",
+        "roceP2p1s0f0": "198.18.5.0/24",
+        "rocep1s0f1": "198.18.2.0/24",
+        "roceP2p1s0f1": "198.18.3.0/24"
+      }
+    },
+    {
+      "name": "dgx4",
+      "rank": 3,
+      "management_ip": "192.0.2.74",
+      "head": false,
+      "roce_peer_hcas": {
+        "0": ["rocep1s0f0", "roceP2p1s0f0"],
+        "2": ["rocep1s0f1", "roceP2p1s0f1"]
+      },
+      "roce_subnets": {
+        "rocep1s0f0": "198.18.6.0/24",
+        "roceP2p1s0f0": "198.18.7.0/24",
+        "rocep1s0f1": "198.18.4.0/24",
+        "roceP2p1s0f1": "198.18.5.0/24"
+      }
+    }
+  ]
+}

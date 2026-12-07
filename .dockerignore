@@ -1,0 +1,12 @@
+.git
+.github
+docs/
+tests/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+config/nodes.json
+*.png
+*.json.gz

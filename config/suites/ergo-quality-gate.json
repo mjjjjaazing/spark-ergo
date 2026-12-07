@@ -1,0 +1,150 @@
+{
+  "schema_version": 1,
+  "suite_name": "ergo-quality-gate-v1",
+  "description": "Frozen held-out quality, tool-calling, KL-divergence, and temp=0 determinism gate for Amazon Ergo quants and backends.",
+  "thresholds": {
+    "max_mean_kl": 0.08,
+    "min_top1_agreement": 0.90,
+    "min_tool_pass_rate": 1.0,
+    "min_reasoning_pass_rate": 1.0,
+    "require_zero_determinism_diffs": true
+  },
+  "cases": [
+    {
+      "id": "code-unified-diff-1",
+      "domain": "coding",
+      "max_tokens": 512,
+      "temperature": 0.0,
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a concise systems engineer. Return only code when asked."
+        },
+        {
+          "role": "user",
+          "content": "Write a Python function `lru_slot_select(slots: list[int], hot: set[int]) -> int` that returns the first slot not in `hot`, or `slots[0]` if all slots are hot. Raise ValueError if `slots` is empty."
+        }
+      ],
+      "must_contain": ["def lru_slot_select", "ValueError"]
+    },
+    {
+      "id": "code-cuda-stride-2",
+      "domain": "coding",
+      "max_tokens": 1024,
+      "temperature": 0.0,
+      "messages": [
+        {
+          "role": "user",
+          "content": "In an MoE layer with 64 layers, global attention every 4 layers, 8 KV heads split across TP4, head_dim 128, and FP8 KV (1 byte/elem), compute global KV bytes per token per rank. End your reply with `ANSWER: <integer>`."
+        }
+      ],
+      "expected_regex": "ANSWER:\\s*8192\\b"
+    },
+    {
+      "id": "math-modular-3",
+      "domain": "reasoning",
+      "max_tokens": 512,
+      "temperature": 0.0,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Compute (17^3 + 29 * 13) mod 97. End your reply with `ANSWER: <integer>`."
+        }
+      ],
+      "expected_regex": "ANSWER:\\s*52\\b"
+    },
+    {
+      "id": "tool-cluster-status-4",
+      "domain": "tool_calling",
+      "max_tokens": 256,
+      "temperature": 0.0,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Run a read-only doctor check for profile `tp4-ring-exl3-250` with live SSH probes enabled."
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "run_spark_doctor",
+            "description": "Run read-only preflight checks on the DGX Spark cluster.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "profile": {"type": "string"},
+                "live": {"type": "boolean"}
+              },
+              "required": ["profile", "live"],
+              "additionalProperties": false
+            }
+          }
+        }
+      ],
+      "expected_tool_call": {
+        "name": "run_spark_doctor",
+        "required_args": {
+          "profile": "tp4-ring-exl3-250",
+          "live": true
+        }
+      }
+    },
+    {
+      "id": "tool-shard-plan-5",
+      "domain": "tool_calling",
+      "max_tokens": 256,
+      "temperature": 0.0,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Plan TP4 expert sharding for checkpoint `ergo-mxfp4` targeting 4 ranks with FP8 KV cache."
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan_expert_sharding",
+            "description": "Compute per-rank safetensors sharding layout.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "model": {"type": "string"},
+                "tp_size": {"type": "integer"},
+                "kv_dtype": {"type": "string", "enum": ["fp8", "bf16"]}
+              },
+              "required": ["model", "tp_size", "kv_dtype"],
+              "additionalProperties": false
+            }
+          }
+        }
+      ],
+      "expected_tool_call": {
+        "name": "plan_expert_sharding",
+        "required_args": {
+          "model": "ergo-mxfp4",
+          "tp_size": 4,
+          "kv_dtype": "fp8"
+        }
+      }
+    },
+    {
+      "id": "json-strict-6",
+      "domain": "structured_output",
+      "max_tokens": 256,
+      "temperature": 0.0,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Return a raw JSON object with exact keys `model`, `tp_size`, and `resident` set to `\"ergo\"`, `4`, and `true`. Output JSON only, no markdown fences."
+        }
+      ],
+      "expected_json": {
+        "model": "ergo",
+        "tp_size": 4,
+        "resident": true
+      }
+    }
+  ]
+}

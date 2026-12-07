@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spark-ergo"
+version = "0.1.0"
+description = "Reproducible 4x DGX Spark deployment and quantization recipe for Amazon Ergo (1.1T MoE)"
+requires-python = ">=3.10"
+
+[project.scripts]
+spark-ergo = "spark_ergo.cli:main"
+
+[project.entry-points."vllm.general_plugins"]
+spark_ergo_exl3 = "spark_ergo.vllm_plugin:register"
+
+[tool.setuptools.packages.find]
+include = ["spark_ergo*"]
