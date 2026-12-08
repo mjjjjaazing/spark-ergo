@@ -14,23 +14,25 @@ Built for production OpenAI-compatible serving with full `vLLM` continuous batch
 
 ![Amazon Ergo 1.1T on 4x NVIDIA DGX Spark Benchmarks](docs/benchmarks-4x-spark.png)
 
-Measured live on 4× DGX Spark running [`Mia-AiLab/Ergo-1.1T-EXL3-4x-DGX-Sparks`](https://huggingface.co/Mia-AiLab/Ergo-1.1T-EXL3-4x-DGX-Sparks) (2.50 bpw `mcg` EXL3, TP4 sharded) + [`HawkBearPig/Ergo-dspark-EXL3-4bit`](https://huggingface.co/HawkBearPig/Ergo-dspark-EXL3-4bit) (`K=7`, BF16 draft KV pool) + `8 GiB/rank` unified FP8 target KV cache:
+Measured live on 4× DGX Spark running [`Mia-AiLab/Ergo-1.1T-EXL3-4x-DGX-Sparks`](https://huggingface.co/Mia-AiLab/Ergo-1.1T-EXL3-4x-DGX-Sparks) (2.50 bpw `mcg` EXL3, TP4 sharded) + [`HawkBearPig/Ergo-dspark-EXL3-4bit`](https://huggingface.co/HawkBearPig/Ergo-dspark-EXL3-4bit) (`K=7`, isolated BF16 `--draft-kv-pool`) + `8 GiB/rank` Hybrid FP8 target KV cache (`524,288` max context, `711,029` logical KV tokens, `prefix_cache_retention_interval=8192`):
 
 | Workload | `spark-ergo` (vLLM + EXL3 2.50 bpw + `K=7` DSpark) | Notes |
 |---|---:|---|
+| **Max context / KV pool** | **`524,288` (`512K`)** / **`711,029` KV tokens** | Hybrid KV + isolated `--draft-kv-pool` (`0%` padding waste, native `bs=64`, `8 GiB/rank`) |
 | **Cold prefill (`1.6K`)** | **`1,304 tok/s`** (`1.26s`) | `+30%` over initial release (`963–1,037 tok/s`) |
 | **Cold prefill (`4.1K`)** | **`1,693 tok/s`** (`2.43s`) | Stage C N-chunk + zero-SM RDMA ring |
 | **Cold prefill (`8.2K`)** | **`1,774–1,867 tok/s`** (`4.40–4.64s`) | Faster at `8.2K` than initial release was at `6.5K` (`5.21s`) |
-| **Cold prefill (`30K`)** | **`1,945–1,982 tok/s`** (`15.20–15.49s`) | **`+64%`** over initial release (`~1,193 tok/s`, `25.3s`) |
+| **Cold prefill (`30K`)** | **`1,945–2,007 tok/s`** (`15.01–15.49s`) | **`+68%`** over initial release (`~1,193 tok/s`, `25.3s`) |
 | **Cold prefill (`60K`)** | **`1,796–1,865 tok/s`** (`32.29–33.53s`) | Custom `sm_121a` CUDA FP8 flash prefill attention (`145 TF`) |
-| **Cold prefill (`100K`)** | **`1,803–1,845 tok/s`** (`54.09–55.36s`) | **`-37s` (`-41%`)** cold TTFT vs initial release (`91.2s`) |
-| **Warm chat (`100K` cached prefix)** | **`26.8–30.9 tok/s`** (`0.28s` TTFT) | Automatic prefix caching, zero sliding-window eviction |
-| **Decode (`c=1`)** | **`44.9 tok/s`** (128-tok) / **`48.5 tok/s`** (512-tok code) | **`112–113 ms/step`** (`-16%` step latency vs `133 ms` initial release) |
+| **Cold prefill (`100K`)** | **`1,803–1,846 tok/s`** (`54.06–55.36s`) | **`-37s` (`-41%`)** cold TTFT vs initial release (`91.2s`) |
+| **Cold prefill (`275K`)** | **`1,537 tok/s`** (`178.9s`) | Single-session `274,889`-token prefill cleanly inside `8 GiB/rank` KV |
+| **Warm chat (`100K` / `275K` cached prefix)** | **`0.28s` TTFT (`100K`) / `0.53s` TTFT (`275K`)** | `99.99%` same-session prefix hit; `77.6%` cross-session hit on `<32K` shared prompts (`retention_interval=8192`) |
+| **Decode (`c=1`)** | **`44.9 tok/s`** (128-tok) / **`48.5 tok/s`** (512-tok code) | **`111–113 ms/step`** (`-16%` step latency vs `133 ms` initial release) |
 | **Decode (`c=2`)** | **`56.7 tok/s`** aggregate | Continuous batching + Sparknet one-shot `ReduceScatter` |
 | **Decode (`c=4`)** | **`92.0–97.0 tok/s`** aggregate | `192 ms/step` warm, SM121 `decode_moe` v4 + `fp8_gemv_sm121` |
-| **Decode (`c=8`)** | **`116.6–126.4 tok/s`** aggregate | `287 ms/step` full `T=64` CUDAGraph-captured verification |
+| **Decode (`c=8`)** | **`116.6–126.4 tok/s`** aggregate | `268–287 ms/step` full `T=64` CUDAGraph-captured verification |
 | **Frozen quality gate (`./bin/spark-ergo eval`)** | **`6/6` pass, `100%` tools, `0` det diffs** | Verified across consecutive warm passes; diverse `3.7K`-tok KL `0.043` |
-| **Host RAM headroom** | **`4.7–6.5 GiB` available / node** (`<= 112 GiB` cap) | `status=running`, `0` OOMs, `0` restarts, `0` Xids |
+| **Host RAM headroom** | **`5.4–7.1 GiB` available / node** (`<= 112 GiB` cap) | `status=running`, `0` OOMs, `0` restarts, `0` Xids |
 
 ### How This Compares to Native C++ (`dgpp`) on 4× DGX Spark
 - **Cold prefill (`1.6K–100K`):** `spark-ergo` is **`2.5×–3.9×` faster** (`1,774–1,982 tok/s` vs `~470–550 tok/s`, cutting a 100K cold prefill from `>3m` down to `54s`).

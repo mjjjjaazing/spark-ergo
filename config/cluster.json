@@ -247,7 +247,9 @@
       "kv_cache_memory_bytes": 8589934592,
       "pin_container_cpus": false,
       "enable_prefix_caching": true,
-      "disable_hybrid_kv_cache_manager": true,
+      "disable_hybrid_kv_cache_manager": false,
+      "draft_kv_pool": true,
+      "prefix_cache_retention_interval": 8192,
       "max_num_batched_tokens": 8192,
       "num_speculative_tokens": 7,
       "dspark_draft_topk": 4096,
@@ -365,9 +367,9 @@
       "kv_cache_dtype": "fp8",
       "kv_pool_gib_per_rank": 8.0,
       "runtime_overhead_gib_per_rank": 5.5,
-      "max_model_len": 131072,
+      "max_model_len": 524288,
       "max_num_seqs": 8,
-      "notes": "Mia 2.50 bpw EXL3 (mcg) on zero-skew TP4 with SM121 decode_moe v4 + FP8 GEMV + Sparknet one-shot ReduceScatter (T>=8) + fused shared+routed combine + DSpark top-k 4096, and the M20 prefill stack (N=2 Stage C mc=4096, zero-SM dual-rail pinned-UMA libibverbs RDMA prefill ring nsub=8, MoE v4 DOWN_N512, custom sm_121a CUDA FP8 flash prefill attention stages=3 max_splits=2, Ring v3 NVFP4-b16 + zero-unpack FP8-b128h AG, fused Norm+WHT v2), K=7 DSpark, and 8 GiB/rank unified FP8 prefix-cached KV (~226K slots)."
+      "notes": "Mia 2.50 bpw EXL3 (mcg) on zero-skew TP4 with SM121 decode_moe v4 + FP8 GEMV + Sparknet one-shot ReduceScatter (T>=8) + fused shared+routed combine + DSpark top-k 4096, the M20 prefill stack (N=2 Stage C mc=4096, zero-SM dual-rail pinned-UMA libibverbs RDMA prefill ring nsub=8, MoE v4 DOWN_N512, custom sm_121a CUDA FP8 flash prefill attention stages=3 max_splits=2, Ring v3 NVFP4-b16 + zero-unpack FP8-b128h AG, fused Norm+WHT v2), K=7 DSpark, and 8 GiB/rank Hybrid FP8 KV with isolated --draft-kv-pool and --prefix-cache-retention-interval 8192 (711K logical KV slots, 512K max_model_len, 0% padding waste, native bs=64)."
     },
     "tp4-ring-exl3-250-4k": {
       "phase": "exl3-250-4k",

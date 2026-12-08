@@ -60,6 +60,26 @@ def validate_cluster_config(cfg: dict[str, Any]) -> list[str]:
             topk = prof["dspark_draft_topk"]
             if type(topk) is not int or topk < 1:
                 errors.append(f"Profile '{name}': dspark_draft_topk must be a positive integer")
+        if "draft_kv_pool" in prof:
+            if type(prof["draft_kv_pool"]) is not bool:
+                errors.append(f"Profile '{name}': draft_kv_pool must be a boolean")
+            elif prof["draft_kv_pool"] and prof.get("disable_hybrid_kv_cache_manager"):
+                errors.append(
+                    f"Profile '{name}': draft_kv_pool requires hybrid KV cache manager "
+                    "(cannot combine with disable_hybrid_kv_cache_manager=true)"
+                )
+        if prof.get("draft_kv_pool_cache_fraction") is not None:
+            frac_d = prof["draft_kv_pool_cache_fraction"]
+            if isinstance(frac_d, bool) or not isinstance(frac_d, (int, float)) or frac_d < 0.0:
+                errors.append(
+                    f"Profile '{name}': draft_kv_pool_cache_fraction must be a non-negative number"
+                )
+        if prof.get("prefix_cache_retention_interval") is not None:
+            ret_iv = prof["prefix_cache_retention_interval"]
+            if type(ret_iv) is not int or ret_iv < 0:
+                errors.append(
+                    f"Profile '{name}': prefix_cache_retention_interval must be a non-negative integer"
+                )
         stream = prof.get("expert_streaming", {})
         frac = stream.get("resident_expert_fraction", 1.0)
         if not (0.0 < frac <= 1.0):
