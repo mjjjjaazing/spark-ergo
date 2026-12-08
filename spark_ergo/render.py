@@ -135,14 +135,21 @@ def build_vllm_serve_args(
                 ),
             ]
         )
+        if prof.get("draft_kv_pool"):
+            args.append("--draft-kv-pool")
     else:
         args.extend(
             [
                 "--speculative-config",
                 json.dumps(spec_cfg, separators=(",", ":")),
-                "--draft-kv-pool",
             ]
         )
+        if prof.get("draft_kv_pool", True):
+            args.append("--draft-kv-pool")
+    if prof.get("draft_kv_pool_cache_fraction") is not None:
+        args.extend(["--draft-kv-pool-cache-fraction", str(prof["draft_kv_pool_cache_fraction"])])
+    if prof.get("prefix_cache_retention_interval") is not None:
+        args.extend(["--prefix-cache-retention-interval", str(prof["prefix_cache_retention_interval"])])
     if rank == 0:
         args.extend(["--host", "0.0.0.0", "--port", "8000"])
     else:

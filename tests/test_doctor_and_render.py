@@ -109,7 +109,10 @@ class TestDoctorAndRender(unittest.TestCase):
             self.assertIn(f"/rank-{rank}:/model:ro", " ".join(argv))
             self.assertIn("/model", argv)
             self.assertIn("--enable-prefix-caching", argv)
-            self.assertIn("--disable-hybrid-kv-cache-manager", argv)
+            self.assertNotIn("--disable-hybrid-kv-cache-manager", argv)
+            self.assertIn("--draft-kv-pool", argv)
+            self.assertEqual(argv[argv.index("--prefix-cache-retention-interval") + 1], "8192")
+            self.assertEqual(argv[argv.index("--max-model-len") + 1], "524288")
             self.assertIn("SPARK_ERGO_FP8_DENSE=1", argv)
             self.assertEqual(int(argv[argv.index("--kv-cache-memory-bytes") + 1]), int(8.0 * 2**30))
             self.assertEqual(argv[argv.index("--kv-cache-dtype") + 1], "fp8")
@@ -306,6 +309,34 @@ class TestDoctorAndRender(unittest.TestCase):
         self.assertIn("GLOO_SOCKET_IFNAME=eth0", plan[1]["argv"])
         self.assertIn("NCCL_SOCKET_IFNAME==eth0", plan[1]["argv"])
         self.assertIn("TP_SOCKET_IFNAME=eth0", plan[1]["argv"])
+
+    def test_draft_kv_pool_and_prefix_retention_render_and_validate(self) -> None:
+        from spark_ergo.config import validate_cluster_config
+
+        cfg = copy.deepcopy(self.cfg)
+        prof = cfg["profiles"]["tp4-ring-exl3-250"]
+        prof["disable_hybrid_kv_cache_manager"] = False
+        prof["draft_kv_pool"] = True
+        prof["draft_kv_pool_cache_fraction"] = 0.5
+        prof["prefix_cache_retention_interval"] = 8192
+        prof["max_model_len"] = 524288
+        self.assertEqual(validate_cluster_config(cfg), [])
+        argv = render_cluster_plan(cfg, self.nodes, "tp4-ring-exl3-250")[0]["argv"]
+        self.assertNotIn("--disable-hybrid-kv-cache-manager", argv)
+        self.assertIn("--draft-kv-pool", argv)
+        self.assertEqual(argv[argv.index("--draft-kv-pool-cache-fraction") + 1], "0.5")
+        self.assertEqual(argv[argv.index("--prefix-cache-retention-interval") + 1], "8192")
+        self.assertEqual(argv[argv.index("--max-model-len") + 1], "524288")
+
+        bad = copy.deepcopy(cfg)
+        bad["profiles"]["tp4-ring-exl3-250"]["disable_hybrid_kv_cache_manager"] = True
+        errs = validate_cluster_config(bad)
+        self.assertTrue(any("draft_kv_pool" in e for e in errs))
+
+        bad_ret = copy.deepcopy(cfg)
+        bad_ret["profiles"]["tp4-ring-exl3-250"]["prefix_cache_retention_interval"] = -1
+        errs_ret = validate_cluster_config(bad_ret)
+        self.assertTrue(any("prefix_cache_retention_interval" in e for e in errs_ret))
 
     def test_default_profile_is_recommended_exl3_250(self) -> None:
         self.assertEqual(self.cfg["default_profile"], "tp4-ring-exl3-250")
