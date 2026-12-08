@@ -2,7 +2,7 @@
 
 High-throughput vLLM + EXL3 serving stack for **Amazon Ergo (1.1T MoE, 55B active)** on **4× NVIDIA DGX Spark (GB10 / `sm_121a`)** over switchless dual-ConnectX-7 200 GbE RoCE (`ring4`).
 
-![Amazon Ergo 1.1T on 4x NVIDIA DGX Spark Benchmarks](docs/benchmarks-4x-spark.png)
+![Amazon Ergo 1.1T on 4x NVIDIA DGX Spark — 24h Update Overview](docs/spark-ergo-v2-overview.png)
 
 Built for production OpenAI-compatible serving with full `vLLM` continuous batching, automatic prefix caching, native Ergo tool-calling and reasoning parsers, `K=7` full-vocab DSpark speculative decoding, and custom SM121 CUDA/Triton kernels.
 
@@ -12,7 +12,7 @@ Built for production OpenAI-compatible serving with full `vLLM` continuous batch
 
 ## Verified 4× DGX Spark Performance (`tp4-ring-exl3-250`)
 
-![Amazon Ergo DeepSWE and 76K Cold Prefill Speed](docs/ergo-deepswe-and-speed.png)
+![Amazon Ergo 1.1T on 4x NVIDIA DGX Spark Benchmarks](docs/benchmarks-4x-spark.png)
 
 Measured live on 4× DGX Spark running [`Mia-AiLab/Ergo-1.1T-EXL3-4x-DGX-Sparks`](https://huggingface.co/Mia-AiLab/Ergo-1.1T-EXL3-4x-DGX-Sparks) (2.50 bpw `mcg` EXL3, TP4 sharded) + [`HawkBearPig/Ergo-dspark-EXL3-4bit`](https://huggingface.co/HawkBearPig/Ergo-dspark-EXL3-4bit) (`K=7`, BF16 draft KV pool) + `8 GiB/rank` unified FP8 target KV cache:
 
@@ -25,7 +25,7 @@ Measured live on 4× DGX Spark running [`Mia-AiLab/Ergo-1.1T-EXL3-4x-DGX-Sparks`
 | **Cold prefill (`60K`)** | **`1,796–1,865 tok/s`** (`32.29–33.53s`) | Custom `sm_121a` CUDA FP8 flash prefill attention (`145 TF`) |
 | **Cold prefill (`100K`)** | **`1,803–1,845 tok/s`** (`54.09–55.36s`) | **`-37s` (`-41%`)** cold TTFT vs initial release (`91.2s`) |
 | **Warm chat (`100K` cached prefix)** | **`26.8–30.9 tok/s`** (`0.28s` TTFT) | Automatic prefix caching, zero sliding-window eviction |
-| **Decode (`c=1`)** | **`44.9 tok/s`** (128-tok) / **`48.5–53.0 tok/s`** (512-tok code) | **`112–113 ms/step`** (`-17%` step latency vs `133 ms` initial release) |
+| **Decode (`c=1`)** | **`44.9 tok/s`** (128-tok) / **`48.5 tok/s`** (512-tok code) | **`112–113 ms/step`** (`-16%` step latency vs `133 ms` initial release) |
 | **Decode (`c=2`)** | **`56.7 tok/s`** aggregate | Continuous batching + Sparknet one-shot `ReduceScatter` |
 | **Decode (`c=4`)** | **`92.0–97.0 tok/s`** aggregate | `192 ms/step` warm, SM121 `decode_moe` v4 + `fp8_gemv_sm121` |
 | **Decode (`c=8`)** | **`116.6–126.4 tok/s`** aggregate | `287 ms/step` full `T=64` CUDAGraph-captured verification |
@@ -35,7 +35,7 @@ Measured live on 4× DGX Spark running [`Mia-AiLab/Ergo-1.1T-EXL3-4x-DGX-Sparks`
 ### How This Compares to Native C++ (`dgpp`) on 4× DGX Spark
 - **Cold prefill (`1.6K–100K`):** `spark-ergo` is **`2.5×–3.9×` faster** (`1,774–1,982 tok/s` vs `~470–550 tok/s`, cutting a 100K cold prefill from `>3m` down to `54s`).
 - **Concurrent serving (`c=4`, `c=8`) & OpenAI API:** `spark-ergo` leads on multi-request aggregate throughput (`92–97 tok/s` at `c=4`, `117–126 tok/s` at `c=8`) while providing standard vLLM OpenAI endpoints, prefix caching, reasoning parsing, and strict function calling.
-- **Single-stream `c=1` decode:** With `112–113 ms/step` (`44.9–53.0 tok/s`), `spark-ergo` now matches bare-metal C++ `dgpp` (`~45–52 tok/s`) on single-stream code decode.
+- **Single-stream `c=1` decode:** With `112–113 ms/step` (`44.9–48.5 tok/s`), `spark-ergo` now matches bare-metal C++ `dgpp` (`~45–52 tok/s`) on single-stream code decode.
 
 ---
 
