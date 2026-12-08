@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 from functools import lru_cache
 from pathlib import Path
 from threading import local
@@ -13,12 +14,12 @@ MAX_TOP_K = 8
 _WORKSPACES = local()
 
 
-@lru_cache(maxsize=1)
-def _load_decode_moe_sm121():
+@lru_cache(maxsize=2)
+def _load_decode_moe_sm121(use_v4):
     path = Path(__file__).resolve().parents[1] / "csrc" / "libdecode_moe_sm121.so"
     try:
         library = ctypes.CDLL(str(path))
-        run = library.spark_ergo_decode_moe_sm121_v3
+        run = library.spark_ergo_decode_moe_sm121_v4 if use_v4 else library.spark_ergo_decode_moe_sm121_v3
         worklist_words = library.spark_ergo_decode_moe_sm121_worklist_words
     except (OSError, AttributeError) as exc:
         raise RuntimeError(f"SM121 EXL3 decode needs the current offline build at {path}") from exc
@@ -76,6 +77,9 @@ def decode_moe_sm121_into(
     ``shared_partial`` must be contiguous ``[T, H]`` on the input device and
     aligned to four elements. The kernel copies it into the first slot and
     converts to the output dtype if needed.
+
+    Set ``SPARK_ERGO_DECODE_MOE_V4=0`` to select the legacy launcher. CUDA
+    graphs replay the launcher selected at capture time.
     """
     import torch
 
@@ -122,7 +126,7 @@ def decode_moe_sm121_into(
                or not t.is_contiguous() for t in group):
             raise ValueError(f"Expected contiguous {dtype} expert tables of shape ({experts},) on {x.device}")
 
-    run, worklist_words = _load_decode_moe_sm121()
+    run, worklist_words = _load_decode_moe_sm121(os.environ.get("SPARK_ERGO_DECODE_MOE_V4", "1") == "1")
     with torch.cuda.device(x.device):
         stream = torch.cuda.current_stream(x.device)
         x = x.contiguous()

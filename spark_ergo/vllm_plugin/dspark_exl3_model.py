@@ -9,6 +9,7 @@ BF16 Markov head, and BF16 confidence head).
 from __future__ import annotations
 
 from collections.abc import Iterable
+from copy import copy
 import os
 from typing import Any
 
@@ -141,7 +142,7 @@ class _DSparkExl3QuantConfig(QuantizationConfig):
 
 
 class _DSparkFP8LinearMethod(LinearMethodBase):
-    """Per-channel FP8 linear method for load-time promoted DSpark `fc`."""
+    """CUTLASS FP8 projection with per-channel weights and per-token activations."""
 
     def __init__(self, w_fp8_t: torch.Tensor, w_scale_t: torch.Tensor) -> None:
         self.w_fp8_t = w_fp8_t
@@ -157,10 +158,21 @@ class _DSparkFP8LinearMethod(LinearMethodBase):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         del layer
-        from vllm import _custom_ops as ops
-
         orig_shape = x.shape
         x_2d = x.reshape(-1, orig_shape[-1])
+        if os.environ.get("SPARK_ERGO_SM121_FP8_GEMV", "0") == "1":
+            from spark_ergo.vllm_plugin.fp8_gemv_sm121 import (
+                fp8_gemv_sm121,
+                supports as fp8_gemv_supports,
+            )
+
+            max_m = min(int(os.environ.get("SPARK_ERGO_SM121_FP8_GEMV_MAX_M", "16")), 16)
+            if fp8_gemv_supports(x_2d, self.w_fp8_t, self.w_scale_t, bias, max_m):
+                out = fp8_gemv_sm121(x_2d, self.w_fp8_t, self.w_scale_t, bias=bias)
+                return out.reshape(*orig_shape[:-1], out.shape[-1])
+
+        from vllm import _custom_ops as ops
+
         q_x, s_x = ops.scaled_fp8_quant(x_2d, use_per_token_if_dynamic=True)
         out = ops.cutlass_scaled_mm(
             q_x,
@@ -216,7 +228,9 @@ class ErgoDSparkExl3MLP(nn.Module):
 class ErgoDSparkExl3ForCausalLM(Qwen3DSparkForCausalLM):
     """Extends vLLM's `Qwen3DSparkForCausalLM` with native EXL3 (`mul1`) draft packs.
 
-    When `config.exl3` is absent, behaves identically to stock `Qwen3DSparkForCausalLM`.
+    `SPARK_ERGO_DSPARK_FP8_LM_HEAD=1` quantizes the shared BF16 head for the draft.
+    A 65,536 x 8,192 shard adds 512 MiB of FP8 weights and 256 KiB of FP32
+    scales per rank.
     """
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -287,6 +301,95 @@ class ErgoDSparkExl3ForCausalLM(Qwen3DSparkForCausalLM):
             )
             if hasattr(self.logits_processor, "head_dtype"):
                 self.logits_processor.head_dtype = None
+
+        self._draft_fp8_logits_dtype: Any = None
+
+    def compute_draft_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        logits = super().compute_draft_logits(hidden_states)
+        target_dtype = getattr(self, "_draft_fp8_logits_dtype", None)
+        if target_dtype is not None and logits.dtype != target_dtype:
+            logits = logits.to(target_dtype)
+        return logits
+
+    def apply_markov_bias_gathered(
+        self,
+        markov_embed: torch.Tensor,
+        logits: torch.Tensor,
+        values: torch.Tensor,
+        index: torch.Tensor,
+    ) -> torch.Tensor:
+        if values.dtype == markov_embed.dtype:
+            return super().apply_markov_bias_gathered(markov_embed, logits, values, index)
+        # Upstream `apply_bias_gathered` calls `baddbmm_` directly on `values`
+        # (float32 when `head_dtype=float32`), which rejects BF16 `markov_w2`.
+        mh = self.model.markov_head
+        weight = mh.markov_w2.weight[index]
+        delta = torch.bmm(weight, markov_embed.unsqueeze(-1)).squeeze(-1).to(values.dtype)
+        scale = self.logits_processor.scale
+        corrected = values + (delta * scale if scale != 1.0 else delta)
+        return logits.scatter_(1, index, corrected)
+
+    def process_weights_after_loading(self) -> None:
+        super().process_weights_after_loading()
+        if os.environ.get("SPARK_ERGO_DSPARK_FP8_LM_HEAD", "0") != "1":
+            return
+        if self.has_own_lm_head or self.config.draft_vocab_size != self.target_vocab_size:
+            raise ValueError(
+                "DSpark FP8 LM head requires a full-vocabulary draft that shares the target head"
+            )
+        self._draft_fp8_lm_head_pending = True
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # vLLM's share_target_lm_head assigns the loaded target head after
+        # process_weights_after_loading, before profiling or CUDA capture.
+        if name == "lm_head" and getattr(self, "_draft_fp8_lm_head_pending", False):
+            super().__setattr__(name, self._copy_fp8_lm_head(value))
+            self._draft_fp8_lm_head_pending = False
+            return
+        super().__setattr__(name, value)
+
+    @torch.inference_mode()
+    def _copy_fp8_lm_head(self, head: ParallelLMHead) -> ParallelLMHead:
+        from vllm import _custom_ops as ops
+
+        weight = getattr(head, "weight", None)
+        if (
+            not isinstance(head, ParallelLMHead)
+            or getattr(weight, "dtype", None) != torch.bfloat16
+            or not weight.is_cuda
+        ):
+            raise ValueError("DSpark FP8 LM head requires a BF16 CUDA ParallelLMHead")
+        head_dtype = getattr(self.logits_processor, "head_dtype", None)
+        fp32_dtype = getattr(torch, "float32", None)
+        if head_dtype not in (None, torch.bfloat16, fp32_dtype):
+            raise ValueError(f"DSpark FP8 LM head unsupported head_dtype={head_dtype!r}")
+        if (
+            hasattr(self.logits_processor, "head_dtype")
+            and fp32_dtype is not None
+            and head_dtype == fp32_dtype
+        ):
+            # Quantized draft heads emit BF16 logits through `apply()`, halving
+            # the draft vocab AllGather payload; `compute_draft_logits` casts
+            # the gathered logits back to `head_dtype` (float32) to match
+            # `DSparkSpeculator.draft_logits.values` (target head stays FP32).
+            self._draft_fp8_logits_dtype = head_dtype
+            self.logits_processor.head_dtype = None
+        q_weight, scale = ops.scaled_fp8_quant(weight.contiguous(), use_per_token_if_dynamic=True)
+        draft_head = copy(head)
+        # The transpose is a column-major CUTLASS view of the contiguous FP8
+        # codes. Keep the shard metadata so LogitsProcessor still performs
+        # the configured TP collective, vocabulary slicing, and logit scaling.
+        draft_head.quant_method = _DSparkFP8LinearMethod(q_weight.t(), scale.reshape(1, -1))
+        numel_fn = getattr(q_weight, "numel", None)
+        n_elems = numel_fn() if callable(numel_fn) else None
+        if isinstance(n_elems, int):
+            shape = getattr(q_weight, "shape", ())
+            print(
+                f"[spark-ergo] installed draft-only FP8 LM head: "
+                f"shape={shape} ({n_elems / (1024 ** 2):.1f} MiB FP8, target BF16 untouched)",
+                flush=True,
+            )
+        return draft_head
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         if not self._is_dspark_exl3:

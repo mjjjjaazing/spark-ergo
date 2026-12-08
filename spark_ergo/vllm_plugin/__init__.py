@@ -87,6 +87,7 @@ def register() -> None:
         import vllm  # noqa: F401
     except ImportError:
         return
+    from spark_ergo.vllm_plugin.decode_profiler import install_decode_profiler
     from spark_ergo.vllm_plugin.ergoq_loader import register_ergo_exl3_quant
     from spark_ergo.vllm_plugin.prefill_profiler import install_prefill_profiler
     from spark_ergo.vllm_plugin.sparknet_comm import install_sparknet_communicator_patch
@@ -95,9 +96,15 @@ def register() -> None:
     register_ergo_exl3_quant()
     install_sparknet_communicator_patch()
     install_sm121_triton_attn_patch()
+    import os
+    if os.environ.get("SPARK_ERGO_PREFILL_NCHUNK", "0") == "1":
+        from spark_ergo.vllm_plugin.stage_c_nchunk import install_host_qsl_stash
+
+        install_host_qsl_stash()
     _install_nccl_high_priority_patch()
     _install_kv_alloc_cache_flush_patch()
     install_prefill_profiler()
+    install_decode_profiler()
 
     from vllm.config import LoadConfig
     from vllm.model_executor.model_loader import register_model_loader

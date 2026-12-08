@@ -117,6 +117,30 @@ def _read_safetensors_header(fd: int) -> tuple[dict[str, Any], int]:
     return json.loads(hdr_bytes.decode("utf-8")), 8 + hdr_len
 
 
+def _overlap_router_with_shared(x: torch.Tensor, shared_fn: Any, route_fn: Any) -> tuple[torch.Tensor, Any]:
+    """`(shared_fn(x), route_fn(x))` with the router on a side stream, overlapped with the shared expert on main.
+
+    Same kernels on the same inputs, so outputs are bit-identical to the serial order. Fork/join is
+    `wait_stream`, which records an event on the source stream: under CUDA graph capture that becomes a
+    fork/join edge pair, and main joins the side stream before returning, as capture requires.
+    No `record_stream()`: the router outputs are allocated on the side stream and dropped on main, but the
+    side stream's next work is the next call's fork, which waits for everything main enqueued before it,
+    so the allocator cannot hand that memory back to the side stream while main still reads it. `x` is only
+    read on the side stream and main joins before anything after this call can overwrite it.
+    The stream is TLS-cached and pre-created in `process_weights_after_loading`, before any capture.
+    """
+    from spark_ergo.vllm_plugin.grouped_prefill import _stream
+
+    main = torch.cuda.current_stream(x.device)
+    side = _stream("decode_router", x.device)
+    side.wait_stream(main)
+    with torch.cuda.stream(side):
+        routed = route_fn(x)
+    shared = shared_fn(x)
+    main.wait_stream(side)
+    return shared, routed
+
+
 class _TPMoEExpertsProxy:
     """Non-Module proxy exposing `.routed_experts` without creating an nn.Module cycle."""
 
@@ -278,6 +302,10 @@ class ErgoExl3TPMoEFeedForward(ErgoMoEFeedForward):
             self.down_trellis, self.down_suh, self.down_svh
         )
         self._exl3_mixedk_bits = build_mixedk_bit_tables(self.up_trellis, self.k_up, self.k_down)
+        if self.up_trellis.is_cuda and os.environ.get("SPARK_ERGO_DECODE_ROUTER_OVERLAP", "0") == "1":
+            from spark_ergo.vllm_plugin.grouped_prefill import _stream
+
+            _stream("decode_router", self.up_trellis.device)  # create the side stream before any graph capture
 
     def _ensure_ptr_tables(self) -> None:
         if self._exl3_up_ptrs is None or self._exl3_up_ptrs[0].device != self.up_trellis.device:
@@ -285,8 +313,17 @@ class ErgoExl3TPMoEFeedForward(ErgoMoEFeedForward):
 
     def _shared_expert(self, x: torch.Tensor) -> torch.Tensor:
         """TP-sharded shared expert before its output norm, fusing ReLU^2 + FP8 quant on prefill."""
-        up, _ = self.shared_up_proj(x)
         min_tokens = int(os.environ.get("SPARK_ERGO_FUSED_SHARED_ACT_MIN_TOKENS", "256"))
+        if (
+            os.environ.get("SPARK_ERGO_RAW_CUBLAS_SHARED", "0") == "1"
+            and x.is_cuda
+            and x.shape[0] >= min_tokens
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            raw_out = _shared_expert_raw_cublas(self.shared_up_proj, self.shared_down_proj, x)
+            if raw_out is not None:
+                return raw_out
+        up, _ = self.shared_up_proj(x)
         if (
             os.environ.get("SPARK_ERGO_FUSED_SHARED_ACT", "1") == "1"
             and up.is_cuda
@@ -618,11 +655,6 @@ class ErgoExl3TPMoEFeedForward(ErgoMoEFeedForward):
                     )
             return combined, None
 
-        shared_partial = self._shared_expert(x)
-        router_logits = torch.mm(x, self.gate_kernel.t(), out_dtype=torch.float32)
-        topk_weights, topk_ids = ergo_route(
-            router_logits, self.router_bias, self.top_k, self.routed_scaling_factor
-        )
         use_decode_sm121 = (
             os.environ.get("SPARK_ERGO_DECODE_MOE_SM121", "0") == "1"
             and 1 <= num_tokens <= 64
@@ -633,6 +665,13 @@ class ErgoExl3TPMoEFeedForward(ErgoMoEFeedForward):
             and 2 <= self.k_down <= 4
             and self._exl3_mixedk_bits is not None
         )
+        if use_decode_sm121 and os.environ.get("SPARK_ERGO_DECODE_ROUTER_OVERLAP", "0") == "1":
+            shared_partial, (topk_weights, topk_ids) = _overlap_router_with_shared(
+                x, self._shared_expert, self._route
+            )
+        else:
+            shared_partial = self._shared_expert(x)
+            topk_weights, topk_ids = self._route(x)
         if use_decode_sm121:
             from spark_ergo.vllm_plugin.decode_moe_sm121 import decode_moe_sm121_into
 
@@ -708,33 +747,68 @@ class ErgoExl3TPMoEFeedForward(ErgoMoEFeedForward):
             tp_rank = get_tensor_model_parallel_rank()
             start = tp_rank * chunk
             valid_n = max(0, min(chunk, num_tokens - start))
+            use_fused_sr = (
+                os.environ.get("SPARK_ERGO_FUSED_SHARED_ROUTED_NORM", "0") == "1"
+                and x.is_cuda
+                and x.dtype == torch.bfloat16
+                and local_routes.dtype == torch.bfloat16
+            )
             if valid_n == chunk:
-                routed_local = ergo_expert_rmsnorm_combine(
-                    local_routes[:, 1:, :],
-                    self.expert_output_norm_scale,
-                    topk_ids[start : start + chunk],
-                    topk_weights[start : start + chunk],
-                    eps=self.eps,
-                    out_dtype=x.dtype,
-                )
-                combined_local = self._combine_shared_and_routed(
-                    routed_local, local_routes[:, 0, :]
-                )
+                if use_fused_sr:
+                    from spark_ergo.vllm_plugin.expert_norm_triton import (
+                        fused_shared_and_routed_rmsnorm_combine,
+                    )
+
+                    combined_local = fused_shared_and_routed_rmsnorm_combine(
+                        local_routes,
+                        topk_ids[start : start + chunk],
+                        topk_weights[start : start + chunk],
+                        self.expert_output_norm_scale,
+                        self.shared_expert_output_norm.scale,
+                        self.eps,
+                    )
+                else:
+                    routed_local = ergo_expert_rmsnorm_combine(
+                        local_routes[:, 1:, :],
+                        self.expert_output_norm_scale,
+                        topk_ids[start : start + chunk],
+                        topk_weights[start : start + chunk],
+                        eps=self.eps,
+                        out_dtype=x.dtype,
+                    )
+                    combined_local = self._combine_shared_and_routed(
+                        routed_local, local_routes[:, 0, :]
+                    )
             elif valid_n > 0:
                 combined_local = torch.zeros(
                     (chunk, x.shape[1]), dtype=x.dtype, device=x.device
                 )
-                routed_valid = ergo_expert_rmsnorm_combine(
-                    local_routes[:valid_n, 1:, :],
-                    self.expert_output_norm_scale,
-                    topk_ids[start : start + valid_n],
-                    topk_weights[start : start + valid_n],
-                    eps=self.eps,
-                    out_dtype=x.dtype,
-                )
-                combined_local[:valid_n] = self._combine_shared_and_routed(
-                    routed_valid, local_routes[:valid_n, 0, :]
-                )
+                if use_fused_sr:
+                    from spark_ergo.vllm_plugin.expert_norm_triton import (
+                        fused_shared_and_routed_rmsnorm_combine,
+                    )
+
+                    fused_shared_and_routed_rmsnorm_combine(
+                        local_routes[:valid_n],
+                        topk_ids[start : start + valid_n],
+                        topk_weights[start : start + valid_n],
+                        self.expert_output_norm_scale,
+                        self.shared_expert_output_norm.scale,
+                        self.eps,
+                        out=combined_local[:valid_n],
+                    )
+                else:
+                    routed_valid = ergo_expert_rmsnorm_combine(
+                        local_routes[:valid_n, 1:, :],
+                        self.expert_output_norm_scale,
+                        topk_ids[start : start + valid_n],
+                        topk_weights[start : start + valid_n],
+                        eps=self.eps,
+                        out_dtype=x.dtype,
+                    )
+                    combined_local[:valid_n] = self._combine_shared_and_routed(
+                        routed_valid, local_routes[:valid_n, 0, :]
+                    )
             else:
                 combined_local = torch.zeros(
                     (chunk, x.shape[1]), dtype=x.dtype, device=x.device
@@ -759,6 +833,33 @@ class ErgoExl3TPMoEFeedForward(ErgoMoEFeedForward):
         return routed, shared
 
     def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            os.environ.get("SPARK_ERGO_FP8_ROUTER", "0") == "1"
+            and x.is_cuda
+            and x.shape[0] >= 256
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            from spark_ergo.vllm_plugin.ergo_exl3_quant import lookup_prequant_fp8
+            from spark_ergo.vllm_plugin.prefill_fast_ops import router_logits_fp8
+
+            if not hasattr(self, "_gate_fp8_t"):
+                from vllm import _custom_ops as ops
+
+                qw, ws = ops.scaled_fp8_quant(self.gate_kernel.contiguous(), use_per_token_if_dynamic=True)
+                self._gate_fp8_t = qw.t()
+                self._gate_fp8_scale = ws.reshape(1, -1)
+            x2d = x.reshape(-1, x.shape[-1]).contiguous()
+            pre = lookup_prequant_fp8(x2d)
+            if pre is not None:
+                qx, xs = pre
+            else:
+                from vllm import _custom_ops as ops
+
+                qx, xs = ops.scaled_fp8_quant(x2d, use_per_token_if_dynamic=True)
+            router_logits = router_logits_fp8(qx, xs, self._gate_fp8_t, self._gate_fp8_scale)
+            return ergo_route(
+                router_logits, self.router_bias, self.top_k, self.routed_scaling_factor
+            )
         router_logits = torch.mm(x, self.gate_kernel.t(), out_dtype=torch.float32)
         return ergo_route(
             router_logits, self.router_bias, self.top_k, self.routed_scaling_factor
@@ -785,8 +886,87 @@ class ErgoExl3TPMoEFeedForward(ErgoMoEFeedForward):
         self._ensure_ptr_tables()
         return self._exl3_mixedk_bits is not None
 
-    def _pipelined_prefill(self, x: torch.Tensor, x_chunks_fn: Any = None, defer_tail_wait: bool = False) -> Any:
-        from spark_ergo.vllm_plugin.grouped_prefill import grouped_prefill_fp8_tp4_pipelined
+    def _pipelined_prefill(
+        self,
+        x: torch.Tensor,
+        x_chunks_fn: Any = None,
+        defer_tail_wait: bool = False,
+        return_packed: bool = False,
+    ) -> Any:
+        if os.environ.get("SPARK_ERGO_RING_V3", "0") == "1":
+            if os.environ.get("SPARK_ERGO_RDMA_RING", "0") == "1":
+                from spark_ergo.vllm_plugin.prefill_rdma_ring import (
+                    grouped_prefill_fp8_tp4_pipelined_rdma as _pipelined_v3_fn,
+                )
+            else:
+                from spark_ergo.vllm_plugin.prefill_comm_v3 import (
+                    grouped_prefill_fp8_tp4_pipelined_v3 as _pipelined_v3_fn,
+                )
+
+            moe_pack_fn = None
+            if os.environ.get("SPARK_ERGO_MOE_V4", "0") == "1" and not self.mul1:
+                from spark_ergo.vllm_plugin.grouped_prefill import grouped_prefill_fp8_tp4_pack_v4
+
+                def moe_pack_fn(x_mc, topk_ids, pack, fmt, ol):
+                    grouped_prefill_fp8_tp4_pack_v4(
+                        x_mc,
+                        topk_ids,
+                        self._exl3_up_ptrs,
+                        self._exl3_down_ptrs,
+                        self._exl3_mixedk_bits,
+                        self.inter_local,
+                        self.mul1,
+                        self._exl3_up_inv_scale_sq,
+                        pack,
+                        out_fmt=fmt,
+                        outliers=ol,
+                        up_bits=self.k_up,
+                        down_bits=self.k_down,
+                    )
+            elif os.environ.get("SPARK_ERGO_MOE_V3", "0") == "1" and not self.mul1:
+                from spark_ergo.vllm_plugin.grouped_prefill import grouped_prefill_fp8_tp4_pack_v3
+
+                def moe_pack_fn(x_mc, topk_ids, pack, fmt, ol):
+                    grouped_prefill_fp8_tp4_pack_v3(
+                        x_mc,
+                        topk_ids,
+                        self._exl3_up_ptrs,
+                        self._exl3_down_ptrs,
+                        self._exl3_mixedk_bits,
+                        self.inter_local,
+                        self.mul1,
+                        self._exl3_up_inv_scale_sq,
+                        pack,
+                        out_fmt=fmt,
+                        outliers=ol,
+                        up_bits=self.k_up,
+                        down_bits=self.k_down,
+                    )
+
+            return _pipelined_v3_fn(
+                x,
+                self._shared_expert,
+                self._route,
+                self._exl3_up_ptrs,
+                self._exl3_down_ptrs,
+                self._exl3_mixedk_bits,
+                self.inter_local,
+                self.mul1,
+                self._exl3_up_inv_scale_sq,
+                self.expert_output_norm_scale,
+                self.shared_expert_output_norm.scale,
+                self.eps,
+                x_chunks_fn=x_chunks_fn,
+                defer_tail_wait=defer_tail_wait,
+                moe_pack_fn=moe_pack_fn,
+                return_packed=return_packed,
+            )
+        if os.environ.get("SPARK_ERGO_RING_V2", "0") == "1":
+            from spark_ergo.vllm_plugin.prefill_comm_v2 import (
+                grouped_prefill_fp8_tp4_pipelined_v2 as grouped_prefill_fp8_tp4_pipelined,
+            )
+        else:
+            from spark_ergo.vllm_plugin.grouped_prefill import grouped_prefill_fp8_tp4_pipelined
 
         return grouped_prefill_fp8_tp4_pipelined(
             x,
@@ -867,10 +1047,80 @@ def _residual_norm_rows(
     op: Any, residual_out: torch.Tensor, branch: torch.Tensor, residual: torch.Tensor,
     post_weight: torch.Tensor, branch_coef: torch.Tensor, residual_coef: torch.Tensor,
     next_weight: torch.Tensor, eps: float, next_out: torch.Tensor | None = None,
+    *, outliers: tuple[int, ...] = (), up_suh: torch.Tensor | None = None,
+    want_bf16: bool = True, rot_fp8: torch.Tensor | None = None, rot_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Ergo `residual_norm` (per-row kernel) on a row block: writes the new residual into the `residual_out` view,
     returns the next projection's input (written into `next_out` when given). With `op` the kernel writes both in
     place; otherwise they are copied."""
+    use_v2 = (
+        branch.is_cuda
+        and not torch.cuda.is_current_stream_capturing()
+        and (
+            branch.dtype == torch.uint8
+            or up_suh is not None
+            or not want_bf16
+            or (
+                os.environ.get("SPARK_ERGO_FUSED_RESIDUAL_NORM_V2", "0") == "1"
+                and branch.dtype == torch.bfloat16
+                and branch.shape[0] >= 256
+            )
+        )
+    )
+    if use_v2:
+        from spark_ergo.vllm_plugin.ergo_exl3_quant import register_prequant_fp8
+        from spark_ergo.vllm_plugin.grouped_prefill import _workspace, register_prerot_moe
+        from spark_ergo.vllm_plugin.prefill_fast_ops_v2 import fused_residual_norm_fp8_v2
+
+        want_fp8 = os.environ.get("SPARK_ERGO_FUSED_NORM_QUANT_CHAIN", "0") == "1" or not want_bf16
+        m, h = residual.shape
+        if want_bf16:
+            next_buf = (
+                torch.empty((m, h), dtype=torch.bfloat16, device=residual.device)
+                if next_out is None
+                else next_out
+            )
+            next_bf16_arg = next_buf
+        else:
+            next_buf = (
+                _workspace("unwritten_bf16_key", (m, h), torch.bfloat16, residual.device)
+                if next_out is None
+                else next_out
+            )
+            next_bf16_arg = None
+        _, _, q_fp8, s_fp8, r_fp8, r_scale = fused_residual_norm_fp8_v2(
+            branch, residual, post_weight, branch_coef, residual_coef, next_weight, eps,
+            outliers=outliers,
+            up_suh=up_suh,
+            residual_out=residual_out, next_bf16=next_bf16_arg,
+            rot_fp8=rot_fp8, rot_scale=rot_scale,
+            want_bf16=want_bf16, want_fp8=want_fp8,
+        )
+        if want_fp8 and q_fp8 is not None and s_fp8 is not None:
+            register_prequant_fp8(next_buf, q_fp8, s_fp8)
+        if r_fp8 is not None and r_scale is not None:
+            register_prerot_moe(next_buf, r_fp8, r_scale)
+        return next_buf
+    if (
+        os.environ.get("SPARK_ERGO_FUSED_RESIDUAL_NORM", "0") == "1"
+        and branch.is_cuda
+        and branch.dtype == torch.bfloat16
+        and branch.shape[0] >= 256
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        from spark_ergo.vllm_plugin.prefill_fast_ops import fused_residual_norm_fp8
+
+        want_fp8 = os.environ.get("SPARK_ERGO_FUSED_NORM_QUANT_CHAIN", "0") == "1"
+        next_bf16 = torch.empty_like(branch) if next_out is None else next_out
+        _, next_bf16, q_fp8, s_fp8 = fused_residual_norm_fp8(
+            branch, residual, post_weight, branch_coef, residual_coef, next_weight, eps,
+            residual_out=residual_out, next_bf16=next_bf16, want_bf16=True, want_fp8=want_fp8,
+        )
+        if want_fp8 and q_fp8 is not None and s_fp8 is not None:
+            from spark_ergo.vllm_plugin.ergo_exl3_quant import register_prequant_fp8
+
+            register_prequant_fp8(next_bf16, q_fp8, s_fp8)
+        return next_bf16
     if op is None:
         new_residual, next_input = _ergo_model_mod.residual_norm(
             branch, residual, post_weight, branch_coef, residual_coef, next_weight, eps
@@ -946,28 +1196,36 @@ class _PendingTail:
 
     residual: torch.Tensor
     next_input: torch.Tensor
-    ffn_out: torch.Tensor
+    ffn_out: Any
     mid_residual: torch.Tensor
     norm: Any
     mix: Any
     next_weight: torch.Tensor
     done: list[Any]
     bounds: list[tuple[int, int]]
+    layer_id: int = -1
 
 
-def _finish_pending_rows(rn_op: Any, pend: _PendingTail, h: int) -> None:
+def _finish_pending_rows(rn_op: Any, pend: _PendingTail, h: int, *, want_bf16: bool = True) -> None:
     lo, hi = pend.bounds[h]
-    torch.cuda.current_stream(pend.ffn_out.device).wait_event(pend.done[h])
+    device = pend.residual.device
+    torch.cuda.current_stream(device).wait_event(pend.done[h])
+    is_packed = hasattr(pend.ffn_out, "data") and hasattr(pend.ffn_out, "outliers")
+    branch_slice = pend.ffn_out.data[lo:hi] if is_packed else pend.ffn_out[lo:hi]
+    outliers = pend.ffn_out.outliers if is_packed else ()
     _residual_norm_rows(
-        rn_op, pend.residual[lo:hi], pend.ffn_out[lo:hi], pend.mid_residual[lo:hi], pend.norm.weight,
+        rn_op, pend.residual[lo:hi], branch_slice, pend.mid_residual[lo:hi], pend.norm.weight,
         pend.mix.branch_coefficient, pend.mix.residual_coefficient, pend.next_weight, _norm_eps(pend.norm),
         next_out=pend.next_input[lo:hi],
+        outliers=outliers,
+        want_bf16=want_bf16,
     )
 
 
 def _moe_and_post_ffn_norm(
     block: nn.Module, rn_op: Any, residual: torch.Tensor, attention_input: torch.Tensor, wo_out: torch.Tensor,
     wo_done: list[Any], bounds: list[tuple[int, int]], next_norm: nn.Module, defer: bool = False,
+    *, layer_id: int = -1, wo_packed: list[Any] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, _PendingTail | None]:
     """Post-attention norm per micro-chunk (once its wo AllReduce is done), the pipelined MoE, then the post-FFN norm.
 
@@ -975,27 +1233,79 @@ def _moe_and_post_ffn_norm(
     `_PendingTail` says how to fill them."""
     new_residual = torch.empty_like(residual)
     norm, mix = block.post_attention_norm, block.post_attention_residual
+    ff = block.feed_forward
+    use_packed_moe = (
+        os.environ.get("SPARK_ERGO_RING_V3", "0") == "1"
+        and os.environ.get("SPARK_ERGO_ZERO_UNPACK_AG", "0") == "1"
+        and os.environ.get("SPARK_ERGO_FUSED_RESIDUAL_NORM_V2", "0") == "1"
+        and os.environ.get("SPARK_ERGO_MOE_AG_WIRE", "").strip().lower() in ("fp8b128", "fp8b128h")
+    )
+    use_post_attn_wht = (
+        os.environ.get("SPARK_ERGO_FUSED_POST_ATTN_WHT", "0") == "1"
+        and os.environ.get("SPARK_ERGO_FUSED_RESIDUAL_NORM_V2", "0") == "1"
+        and os.environ.get("SPARK_ERGO_FUSED_NORM_QUANT_CHAIN", "0") == "1"
+        and os.environ.get("SPARK_ERGO_FP8_ROUTER", "0") == "1"
+        and (os.environ.get("SPARK_ERGO_MOE_V4", "0") == "1" or os.environ.get("SPARK_ERGO_MOE_V3", "0") == "1")
+        and not getattr(ff, "mul1", True)
+        and getattr(ff, "_exl3_up_ptrs", None) is not None
+        and getattr(ff, "up_suh", None) is not None
+    )
 
     def ffn_input(idx: int, lo: int, hi: int) -> torch.Tensor:
         assert (lo, hi) == bounds[idx]
-        torch.cuda.current_stream(wo_out.device).wait_event(wo_done[idx])
+        torch.cuda.current_stream(residual.device).wait_event(wo_done[idx])
+        if wo_packed is not None and idx < len(wo_packed):
+            branch = wo_packed[idx].data
+            ol = wo_packed[idx].outliers
+        else:
+            branch = wo_out[lo:hi]
+            ol = ()
+        rows_mc = hi - lo
+        h = residual.shape[1]
+        if use_post_attn_wht and rows_mc >= 256:
+            from spark_ergo.vllm_plugin.grouped_prefill import _is_shared_up_suh, _workspace
+
+            if _is_shared_up_suh(ff._exl3_up_ptrs[1], int(ff._exl3_up_ptrs[0].numel()), h, residual.device):
+                rot_fp8 = _workspace("post_attn_rot_fp8", (rows_mc, h), torch.uint8, residual.device)
+                rot_scale = _workspace("post_attn_rot_scale", (rows_mc,), torch.float32, residual.device)
+                return _residual_norm_rows(
+                    rn_op, new_residual[lo:hi], branch, residual[lo:hi], norm.weight,
+                    mix.branch_coefficient, mix.residual_coefficient, block.ffn_norm.weight, _norm_eps(norm),
+                    outliers=ol, up_suh=ff.up_suh[0], want_bf16=False,
+                    rot_fp8=rot_fp8, rot_scale=rot_scale,
+                )
         return _residual_norm_rows(
-            rn_op, new_residual[lo:hi], wo_out[lo:hi], residual[lo:hi], norm.weight,
+            rn_op, new_residual[lo:hi], branch, residual[lo:hi], norm.weight,
             mix.branch_coefficient, mix.residual_coefficient, block.ffn_norm.weight, _norm_eps(norm),
+            outliers=ol,
         )
 
-    result = block.feed_forward._pipelined_prefill(attention_input, x_chunks_fn=ffn_input, defer_tail_wait=defer)
+    result = ff._pipelined_prefill(
+        attention_input, x_chunks_fn=ffn_input, defer_tail_wait=defer, return_packed=use_packed_moe
+    )
     norm, mix = block.post_ffn_norm, block.post_ffn_residual
     if not defer:
+        if hasattr(result, "data") and hasattr(result, "outliers"):
+            new = torch.empty_like(new_residual)
+            next_input = torch.empty(new_residual.shape, dtype=torch.bfloat16, device=new_residual.device)
+            _residual_norm_rows(
+                rn_op, new, result.data, new_residual, norm.weight,
+                mix.branch_coefficient, mix.residual_coefficient, next_norm.weight, _norm_eps(norm),
+                next_out=next_input,
+                outliers=result.outliers,
+                want_bf16=True,
+            )
+            return new, next_input, None
         new, next_input = _ergo_model_mod.residual_norm(
             result, new_residual, norm.weight, mix.branch_coefficient, mix.residual_coefficient,
             next_norm.weight, _norm_eps(norm),
         )
         return new, next_input, None
     ffn_out, done = result
+    next_in_buf = torch.empty(residual.shape, dtype=torch.bfloat16, device=residual.device)
     pend = _PendingTail(
-        torch.empty_like(residual), torch.empty_like(ffn_out), ffn_out, new_residual, norm, mix, next_norm.weight,
-        done, bounds,
+        torch.empty_like(residual), next_in_buf, ffn_out, new_residual, norm, mix, next_norm.weight,
+        done, bounds, layer_id=layer_id,
     )
     return pend.residual, pend.next_input, pend
 
@@ -1003,6 +1313,7 @@ def _moe_and_post_ffn_norm(
 def _wo_overlap_forward(
     block: nn.Module, forward: Any, rn_op: Any,
     positions: torch.Tensor, residual: torch.Tensor, attention_input: torch.Tensor, next_norm: nn.Module,
+    *, layer_id: int = -1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """MoE block forward for 2-micro-chunk prefill: attention `wo` runs per MoE micro-chunk and its AllReduce for
     chunk 1 overlaps the post-attention norm and MoE compute of chunk 0.
@@ -1011,7 +1322,12 @@ def _wo_overlap_forward(
     goes on the ring comm stream right ahead of the MoE ring. Every later op is per row, so each row sees the
     upstream math. Falls back to `forward` whenever the MoE would not take the 2-chunk pipelined prefill.
     """
-    bounds = _wo_overlap_bounds(block, attention_input)
+    if os.environ.get("SPARK_ERGO_PREFILL_NCHUNK", "0") == "1":
+        from spark_ergo.vllm_plugin.stage_c_nchunk import wo_overlap_bounds_nchunk
+
+        bounds = wo_overlap_bounds_nchunk(block, attention_input)
+    else:
+        bounds = _wo_overlap_bounds(block, attention_input)
     if bounds is None:
         return forward(positions, residual, attention_input, next_norm)
     from spark_ergo.vllm_plugin.grouped_prefill import tp4_allreduce_chunks_async
@@ -1025,7 +1341,9 @@ def _wo_overlap_forward(
 
     _attention_with_split_wo(block, positions, attention_input, wo_forward)
     out, done = reduced
-    new, next_input, _ = _moe_and_post_ffn_norm(block, rn_op, residual, attention_input, out, done, bounds, next_norm)
+    new, next_input, _ = _moe_and_post_ffn_norm(
+        block, rn_op, residual, attention_input, out, done, bounds, next_norm, layer_id=layer_id
+    )
     return new, next_input
 
 
@@ -1196,7 +1514,9 @@ def _stage_c_forward(
             for h in range(2):
                 _finish_pending_rows(rn_op, pend, h)
             state["pending"] = None
-        return _wo_overlap_forward(block, forward, rn_op, positions, residual, attention_input, next_norm)
+        return _wo_overlap_forward(
+            block, forward, rn_op, positions, residual, attention_input, next_norm, layer_id=index
+        )
     from spark_ergo.vllm_plugin.grouped_prefill import (
         get_ring_comm_stream,
         linear_apply_into,
@@ -1241,7 +1561,7 @@ def _stage_c_forward(
         and _stage_c_plan(state["layers"][nxt], attention_input, state) is not None
     )
     new, next_input, state["pending"] = _moe_and_post_ffn_norm(
-        block, rn_op, residual, attention_input, ws[0], done, bounds, next_norm, defer
+        block, rn_op, residual, attention_input, ws[0], done, bounds, next_norm, defer, layer_id=index
     )
     return new, next_input
 
@@ -1273,8 +1593,15 @@ def _install_fused_nope_qk_norm(layers: Iterable[nn.Module]) -> int:
             _attn: Any = attn,
             _orig: Any = orig_forward,
         ) -> torch.Tensor:
-            min_tokens = int(os.environ.get("SPARK_ERGO_FUSED_NOPE_QK_NORM_MIN_TOKENS", "256"))
-            if not x.is_cuda or x.shape[0] < min_tokens or torch.cuda.is_current_stream_capturing():
+            # Decode opt-in: the kernel has no host syncs (graph-replay tested), but it is not bit-identical
+            # to the PyTorch chain (FP32 div_rn vs rsqrt), so it stays off by default for decode.
+            decode = os.environ.get("SPARK_ERGO_DECODE_FUSED_NOPE_NORM", "0") == "1"
+            min_tokens = 1 if decode else int(os.environ.get("SPARK_ERGO_FUSED_NOPE_QK_NORM_MIN_TOKENS", "256"))
+            if (
+                not x.is_cuda
+                or x.shape[0] < min_tokens
+                or (not decode and torch.cuda.is_current_stream_capturing())
+            ):
                 return _orig(positions, x)
             from spark_ergo.vllm_plugin.fused_prefill_ops import fused_nope_qk_norm
 
@@ -1297,7 +1624,248 @@ def _install_fused_nope_qk_norm(layers: Iterable[nn.Module]) -> int:
     return count
 
 
-def _install_wo_overlap(layers: Iterable[nn.Module], model: Any = None) -> int:
+def _shared_expert_raw_cublas(
+    up_layer: nn.Module,
+    down_layer: nn.Module,
+    x: torch.Tensor,
+) -> torch.Tensor | None:
+    """Raw cuBLASLt `shared_up` + `fused_scaled_relu2_fp8_quant` + `shared_down` GEMM.
+
+    Returns None when the layers or input are ineligible so `_shared_expert` falls back cleanly.
+    """
+    from spark_ergo.vllm_plugin.ergo_exl3_quant import (
+        fp8_per_token_linear_method_cls,
+        lookup_prequant_fp8,
+        use_torch_scaled_mm,
+    )
+    from spark_ergo.vllm_plugin.prefill_fast_ops_v2 import (
+        RELU2_COLS,
+        cublas_fp8_raw_gemm,
+        fused_scaled_relu2_fp8_quant,
+    )
+
+    fp8_cls = fp8_per_token_linear_method_cls()
+    if (
+        x.dtype != torch.bfloat16
+        or not isinstance(getattr(up_layer, "quant_method", None), fp8_cls)
+        or not isinstance(getattr(down_layer, "quant_method", None), fp8_cls)
+        or getattr(up_layer, "bias", None) is not None
+        or getattr(down_layer, "bias", None) is not None
+        or getattr(down_layer, "reduce_results", False)
+        or not getattr(down_layer, "input_is_parallel", True)
+        or not hasattr(up_layer, "weight_scale")
+        or not hasattr(down_layer, "weight_scale")
+    ):
+        return None
+    w_up = up_layer.weight
+    n_up = int(w_up.shape[1])
+    if n_up not in RELU2_COLS:
+        return None
+    x_2d = x.reshape(-1, x.shape[-1])
+    if not x_2d.is_contiguous():
+        x_2d = x_2d.contiguous()
+    m = int(x_2d.shape[0])
+    pre = (
+        lookup_prequant_fp8(x_2d)
+        if os.environ.get("SPARK_ERGO_FUSED_NORM_QUANT_CHAIN", "0") == "1"
+        else None
+    )
+    if pre is not None:
+        q_x, x_scale = pre
+    else:
+        from vllm import _custom_ops as ops
+
+        q_x, x_scale = ops.scaled_fp8_quant(x_2d, use_per_token_if_dynamic=True)
+    raw = cublas_fp8_raw_gemm(q_x, w_up, out_dtype=torch.bfloat16, backend="flashinfer")
+    q_act, s_act = fused_scaled_relu2_fp8_quant(raw, x_scale, up_layer.weight_scale)
+    w_dn, ws_dn = down_layer.weight, down_layer.weight_scale
+    n_dn = int(w_dn.shape[1])
+    want_tsm = use_torch_scaled_mm(down_layer.quant_method.scaled_mm_mode, m, n_up, n_dn) or (
+        os.environ.get("SPARK_ERGO_DENSE_M2736_OPT", "0") == "1"
+        and n_up == 2048
+        and n_dn == 8192
+        and m >= 2048
+    )
+    if want_tsm:
+        out = torch._scaled_mm(q_act, w_dn, scale_a=s_act, scale_b=ws_dn, out_dtype=x.dtype)
+    else:
+        from vllm import _custom_ops as ops
+
+        out = ops.cutlass_scaled_mm(q_act, w_dn, s_act, ws_dn, out_dtype=x.dtype)
+    return out.reshape(*x.shape[:-1], n_dn)
+
+
+def _install_raw_cublas_wqkv(layers: Iterable[nn.Module]) -> int:
+    """Opt-in (`SPARK_ERGO_RAW_CUBLAS_WQKV=1`) prefill path replacing wqkv + QK-norm/RoPE + KV-write + Q-FP8 cast.
+
+    Runs raw unit-scale cuBLASLt `wqkv` (`cublas_fp8_raw_gemm`), then `fused_scaled_qk_norm_rope_kv_fp8` (applies
+    x_scale * w_scale, QK-RMSNorm, optional RoPE, writes FP8 KV cache, emits FP8/BF16 Q), and invokes attention
+    directly without a second `do_kv_cache_update`. Decode (`m < min_tokens`) and CUDA-graph capture run the original
+    forward unchanged.
+    """
+    if os.environ.get("SPARK_ERGO_RAW_CUBLAS_WQKV", "0") != "1":
+        return 0
+    import sys
+    from spark_ergo.vllm_plugin.ergo_exl3_quant import (
+        fp8_per_token_linear_method_cls,
+        lookup_prequant_fp8,
+    )
+    from spark_ergo.vllm_plugin.prefill_fast_ops_v2 import (
+        cublas_fp8_raw_gemm,
+        fused_scaled_qk_norm_rope_kv_fp8,
+    )
+
+    fp8_cls = fp8_per_token_linear_method_cls()
+    att_mod = sys.modules.get(_ergo_model_mod.Attention.__module__)
+    get_attn_ctx = getattr(att_mod, "get_attention_context", None) if att_mod is not None else None
+    if get_attn_ctx is None:
+        return 0
+
+    count = 0
+    for block in layers:
+        attn = getattr(block, "attention", None)
+        if (
+            attn is None
+            or getattr(attn, "sequence_parallel", True)
+            or getattr(attn, "fuses_all_gather", True)
+            or getattr(attn, "fuses_reduce_scatter", True)
+            or not all(
+                hasattr(attn, a)
+                for a in ("wqkv", "attn", "wo", "q_norm", "k_norm", "eps", "q_size", "kv_size", "head_dim")
+            )
+            or int(attn.head_dim) != 128
+            or not isinstance(getattr(attn.wqkv, "quant_method", None), fp8_cls)
+            or getattr(attn.wqkv, "bias", None) is not None
+        ):
+            continue
+        orig_forward = attn.forward
+
+        def _raw_wqkv_forward(
+            positions: torch.Tensor,
+            x: torch.Tensor,
+            _attn: Any = attn,
+            _orig: Any = orig_forward,
+            _get_ctx: Any = get_attn_ctx,
+        ) -> torch.Tensor:
+            min_tokens = int(os.environ.get("SPARK_ERGO_RAW_CUBLAS_WQKV_MIN_TOKENS", "256"))
+            if (
+                not x.is_cuda
+                or x.dtype != torch.bfloat16
+                or x.shape[0] < min_tokens
+                or torch.cuda.is_current_stream_capturing()
+                or not hasattr(_attn.wqkv, "weight_scale")
+            ):
+                return _orig(positions, x)
+            try:
+                attn_metadata, attn_layer, kv_cache, layer_slot_mapping = _get_ctx(_attn.attn.layer_name)
+            except Exception:
+                return _orig(positions, x)
+            impl = getattr(attn_layer, "impl", None)
+            if (
+                attn_metadata is None
+                or layer_slot_mapping is None
+                or kv_cache is None
+                or kv_cache.ndim != 4
+                or impl is None
+                or getattr(impl, "_is_per_token_head_quant", False)
+                or getattr(attn_layer.attn_backend, "forward_includes_kv_cache_update", True)
+                or getattr(attn_layer, "kv_sharing_target_layer_name", None) is not None
+                or not str(getattr(impl, "kv_cache_dtype", "")).startswith("fp8")
+                or str(getattr(impl, "attn_type", "")).endswith(("ENCODER", "ENCODER_ONLY"))
+            ):
+                return _orig(positions, x)
+
+            k_scale = getattr(attn_layer, "_k_scale", None)
+            v_scale = getattr(attn_layer, "_v_scale", None)
+            if (
+                k_scale is None
+                or v_scale is None
+                or not k_scale.is_cuda
+                or not v_scale.is_cuda
+                or k_scale.numel() != 1
+                or v_scale.numel() != 1
+            ):
+                return _orig(positions, x)
+
+            x_2d = x.reshape(-1, x.shape[-1])
+            if not x_2d.is_contiguous():
+                x_2d = x_2d.contiguous()
+            m = int(x_2d.shape[0])
+            pre = (
+                lookup_prequant_fp8(x_2d)
+                if os.environ.get("SPARK_ERGO_FUSED_NORM_QUANT_CHAIN", "0") == "1"
+                else None
+            )
+            if pre is not None:
+                q_x, x_scale = pre
+            else:
+                from vllm import _custom_ops as ops
+
+                q_x, x_scale = ops.scaled_fp8_quant(x_2d, use_per_token_if_dynamic=True)
+
+            raw = cublas_fp8_raw_gemm(q_x, _attn.wqkv.weight, out_dtype=torch.bfloat16, backend="flashinfer")
+
+            key_cache, value_cache = kv_cache.transpose(1, 2).split(_attn.head_dim, dim=-1)
+            fp8_dtype = getattr(impl, "fp8_dtype", torch.float8_e4m3fn)
+            if key_cache.dtype != fp8_dtype:
+                key_cache = key_cache.view(fp8_dtype)
+                value_cache = value_cache.view(fp8_dtype)
+
+            want_fp8_q = (
+                (
+                    os.environ.get("SPARK_ERGO_SM121_TRITON_ATTN", "0") == "1"
+                    and os.environ.get("SPARK_ERGO_SM121_TRITON_FP8_Q", "1") == "1"
+                )
+                or os.environ.get("SPARK_ERGO_FLASH_PREFILL_FP8", "0") == "1"
+            )
+            q_scale = getattr(attn_layer, "_q_scale", None) if want_fp8_q else None
+            if q_scale is not None and (
+                not q_scale.is_cuda or q_scale.numel() != 1 or q_scale.dtype != torch.float32
+            ):
+                q_scale = None
+
+            rope = _attn.rotary_emb
+            q = fused_scaled_qk_norm_rope_kv_fp8(
+                raw,
+                x_scale,
+                _attn.wqkv.weight_scale,
+                _attn.q_norm.weight,
+                _attn.k_norm.weight,
+                _attn.eps,
+                _attn.q_size,
+                _attn.kv_size,
+                key_cache,
+                value_cache,
+                layer_slot_mapping,
+                k_scale,
+                v_scale,
+                positions=(positions if rope is not None else None),
+                cos_sin_cache=(rope.cos_sin_cache if rope is not None else None),
+                q_scale=q_scale,
+                kv_mul_inverse=False,
+            )
+            output = torch.empty((m, _attn.q_size), dtype=x.dtype, device=x.device)
+            impl.forward(
+                attn_layer,
+                q.view(m, attn_layer.num_heads, _attn.head_dim),
+                None,
+                None,
+                kv_cache,
+                attn_metadata,
+                output=output.view(m, attn_layer.num_heads, attn_layer.head_size_v),
+            )
+            output, _ = _attn.wo(output)
+            return output
+
+        attn.forward = _raw_wqkv_forward  # type: ignore[method-assign]
+        count += 1
+    return count
+
+
+def _install_wo_overlap(
+    layers: Iterable[nn.Module],
+    model: Any = None,
+) -> int:
     """Route every TP MoE block's forward through `_stage_c_forward` (which falls back to `_wo_overlap_forward`).
 
     `layers` is the model's full layer list, in order; `model` supplies `aux_hidden_state_layers`. Returns the
@@ -1315,9 +1883,18 @@ def _install_wo_overlap(layers: Iterable[nn.Module], model: Any = None) -> int:
             print(f"[spark-ergo] wo/MoE prefill overlap off: unexpected {type(block).__name__} layout", flush=True)
             return 0
     rn_op = _residual_norm_out_op()
-    state = {"layers": layers, "model": model, "wrapped": {i for i, _ in blocks}, "pending": None, "split": None}
+    state = {
+        "layers": layers,
+        "model": model,
+        "wrapped": {i for i, _ in blocks},
+        "pending": None,
+        "split": None,
+    }
+    stage_fwd = _stage_c_forward
+    if os.environ.get("SPARK_ERGO_PREFILL_NCHUNK", "0") == "1":
+        from spark_ergo.vllm_plugin.stage_c_nchunk import stage_c_nchunk_forward as stage_fwd
     for i, block in blocks:
-        block.forward = functools.partial(_stage_c_forward, block, block.forward, rn_op, state, i)
+        block.forward = functools.partial(stage_fwd, block, block.forward, rn_op, state, i)
     return len(blocks)
 
 
@@ -1358,11 +1935,14 @@ class ErgoExl3ForCausalLM(ErgoForCausalLM):
         self._is_ergoq_exl3 = is_ergoq_exl3
         self._use_tp_moe = use_tp_moe
         self._use_ep4_moe = use_tp_moe and os.environ.get("SPARK_ERGO_EP4_MOE", "0") == "1"
+
+        model_layers = list(getattr(self.model, "layers", ()))
         if not self._is_ergoq_exl3:
             return
-        _install_fused_nope_qk_norm(getattr(self.model, "layers", ()))
+        _install_fused_nope_qk_norm(model_layers)
+        _install_raw_cublas_wqkv(model_layers)
         if use_tp_moe and not self._use_ep4_moe:
-            _install_wo_overlap(getattr(self.model, "layers", ()), self.model)
+            _install_wo_overlap(model_layers, self.model)
 
         # Mia keeps the native BF16 head and FP32 embeddings.
         if not quant_cfg.routed_only:
@@ -1853,6 +2433,15 @@ class ErgoExl3ForCausalLM(ErgoForCausalLM):
             missing = sorted(params.keys() - loaded)
             if missing:
                 raise RuntimeError(f"Missing Mia checkpoint parameters: {', '.join(missing[:8])}")
+
+        from spark_ergo.vllm_plugin.prefill_long_ctx import install_prefill_cleanups
+
+        install_prefill_cleanups(self)
+        from spark_ergo.vllm_plugin.flash_prefill_fp8_sm121 import (
+            install_from_env as install_flash_prefill_from_env,
+        )
+
+        install_flash_prefill_from_env()
 
         gc.collect()
         if torch.cuda.is_available():

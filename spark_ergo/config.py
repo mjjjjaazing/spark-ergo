@@ -56,6 +56,10 @@ def validate_cluster_config(cfg: dict[str, Any]) -> list[str]:
             errors.append(f"Profile '{name}': unknown model '{prof.get('model')}'")
         if prof.get("drafter") not in drafters:
             errors.append(f"Profile '{name}': unknown drafter '{prof.get('drafter')}'")
+        if "dspark_draft_topk" in prof:
+            topk = prof["dspark_draft_topk"]
+            if type(topk) is not int or topk < 1:
+                errors.append(f"Profile '{name}': dspark_draft_topk must be a positive integer")
         stream = prof.get("expert_streaming", {})
         frac = stream.get("resident_expert_fraction", 1.0)
         if not (0.0 < frac <= 1.0):

@@ -39,7 +39,14 @@ def _workspace(name: str, shape: tuple[int, ...], dtype: Any, device: Any) -> An
     cache = _cache()
     buf = cache.pop(key, None)
     if buf is None or buf.numel() < numel:
+        grew_large = (
+            buf is not None
+            and buf.numel() * buf.element_size() >= (32 << 20)
+            and not torch.cuda.is_current_stream_capturing()
+        )
         buf = None
+        if grew_large:
+            torch.cuda.empty_cache()
         buf = torch.empty(max(numel, 1), dtype=dtype, device=device)
     cache[key] = buf
     return buf[:numel].view(shape)
@@ -49,6 +56,19 @@ def clear_grouped_prefill_workspaces() -> None:
     """Release cached prefill scratch buffers (keeps CUDA streams intact)."""
     import torch
 
+    try:
+        from spark_ergo.vllm_plugin.ergo_exl3_quant import clear_prequant_fp8_cache
+
+        clear_prequant_fp8_cache()
+    except Exception:
+        pass
+    try:
+        from spark_ergo.vllm_plugin.flash_prefill_fp8_sm121 import clear_flash_prefill_scratch
+
+        clear_flash_prefill_scratch()
+    except Exception:
+        pass
+    clear_prerot_moe_cache()
     cache = getattr(_TLS, "cache", None)
     if not cache:
         return
@@ -121,6 +141,168 @@ def _load_grouped_prefill_fp8_lib():
         fn.argtypes = argtypes
         fn.restype = ctypes.c_char_p
     return library
+
+
+@lru_cache(maxsize=1)
+def _load_grouped_prefill_fp8_v2_lib():
+    override = os.environ.get("SPARK_ERGO_V2_LIB", "").strip()
+    library_path = Path(override) if override else Path(__file__).resolve().parents[1] / "csrc" / "libgrouped_prefill_fp8_v2.so"
+    try:
+        library = ctypes.CDLL(str(library_path))
+    except OSError as exc:
+        raise RuntimeError(f"SM121 FP8 grouped prefill v2 needs libgrouped_prefill_fp8_v2.so: {library_path}") from exc
+    p, i32, i64 = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64
+    library.spark_ergo_grouped_prefill_fp8_v2_suh_all_equal.argtypes = [p, i32, i32, p, p]
+    library.spark_ergo_grouped_prefill_fp8_v2_suh_all_equal.restype = ctypes.c_char_p
+    library.spark_ergo_grouped_prefill_fp8_v2_workspace_bytes.argtypes = [i32] * 7
+    library.spark_ergo_grouped_prefill_fp8_v2_workspace_bytes.restype = i64
+    library.spark_ergo_grouped_prefill_fp8_tp4_v2.argtypes = (
+        [p] * 2 + [i32] * 6 + [p] * 9 + [p, i64] + [p] + [i32] * 4 + [p]
+    )
+    library.spark_ergo_grouped_prefill_fp8_tp4_v2.restype = ctypes.c_char_p
+    return library
+
+
+@lru_cache(maxsize=1)
+def _load_grouped_prefill_fp8_v3_lib():
+    override = os.environ.get("SPARK_ERGO_V3_LIB", "").strip()
+    library_path = Path(override) if override else Path(__file__).resolve().parents[1] / "csrc" / "libgrouped_prefill_fp8_v3.so"
+    try:
+        library = ctypes.CDLL(str(library_path))
+    except OSError as exc:
+        raise RuntimeError(f"SM121 FP8 grouped prefill v3 needs libgrouped_prefill_fp8_v3.so: {library_path}") from exc
+    p, i32, i64 = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64
+    library.spark_ergo_grouped_prefill_fp8_v3_row_bytes.argtypes = [i32, i32, i32]
+    library.spark_ergo_grouped_prefill_fp8_v3_row_bytes.restype = i64
+    library.spark_ergo_grouped_prefill_fp8_v3_suh_all_equal.argtypes = [p, i32, i32, p, p]
+    library.spark_ergo_grouped_prefill_fp8_v3_suh_all_equal.restype = ctypes.c_char_p
+    library.spark_ergo_grouped_prefill_fp8_v3_workspace_bytes.argtypes = [i32] * 7
+    library.spark_ergo_grouped_prefill_fp8_v3_workspace_bytes.restype = i64
+    library.spark_ergo_grouped_prefill_fp8_tp4_v3.argtypes = (
+        [p, p]
+        + [i32] * 6
+        + [p, p, p, i32]
+        + [p, p, p, i32]
+        + [p, p, p]
+        + [p, i64]
+        + [p, i32, p, i32]
+        + [i32] * 3
+        + [p]
+    )
+    library.spark_ergo_grouped_prefill_fp8_tp4_v3.restype = ctypes.c_char_p
+    return library
+
+
+@lru_cache(maxsize=1)
+def _load_grouped_prefill_fp8_v4_lib():
+    override = os.environ.get("SPARK_ERGO_V4_LIB", "").strip()
+    library_path = Path(override) if override else Path(__file__).resolve().parents[1] / "csrc" / "libgrouped_prefill_fp8_v4.so"
+    try:
+        library = ctypes.CDLL(str(library_path))
+    except OSError as exc:
+        raise RuntimeError(f"SM121 FP8 grouped prefill v4 needs libgrouped_prefill_fp8_v4.so: {library_path}") from exc
+    p, i32, i64 = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64
+    library.spark_ergo_grouped_prefill_fp8_v4_row_bytes.argtypes = [i32, i32, i32]
+    library.spark_ergo_grouped_prefill_fp8_v4_row_bytes.restype = i64
+    library.spark_ergo_grouped_prefill_fp8_v4_suh_all_equal.argtypes = [p, i32, i32, p, p]
+    library.spark_ergo_grouped_prefill_fp8_v4_suh_all_equal.restype = ctypes.c_char_p
+    library.spark_ergo_grouped_prefill_fp8_v4_workspace_bytes.argtypes = [i32] * 7
+    library.spark_ergo_grouped_prefill_fp8_v4_workspace_bytes.restype = i64
+    library.spark_ergo_grouped_prefill_fp8_tp4_v4.argtypes = (
+        [p, p]
+        + [i32] * 6
+        + [p, p, p, i32]
+        + [p, p, p, i32]
+        + [p, p, p]
+        + [p, i64]
+        + [p, i32, p, i32]
+        + [i32] * 3
+        + [p]
+    )
+    library.spark_ergo_grouped_prefill_fp8_tp4_v4.restype = ctypes.c_char_p
+    return library
+
+
+_SHARED_UP_SUH_CACHE: dict[tuple[int, int, int], bool] = {}
+_BIT_SCALAR_CACHE: dict[tuple[int, int], tuple[int, int]] = {}
+_OUTLIER_DEV_CACHE: dict[tuple[tuple[int, ...], str], Any] = {}
+_PREROT_MOE_CACHE: dict[tuple[int, tuple[int, int]], tuple[Any, Any, Any]] = {}
+
+
+def register_prerot_moe(src_bf16, rot_fp8, rot_scale) -> None:
+    if len(_PREROT_MOE_CACHE) >= 4:
+        _PREROT_MOE_CACHE.clear()
+    _PREROT_MOE_CACHE[(int(src_bf16.data_ptr()), tuple(src_bf16.shape))] = (src_bf16, rot_fp8, rot_scale)
+
+
+def lookup_prerot_moe(x):
+    if not _PREROT_MOE_CACHE:
+        return None
+    entry = _PREROT_MOE_CACHE.get((int(x.data_ptr()), tuple(x.shape)))
+    if entry is None:
+        return None
+    ref, rot_fp8, rot_scale = entry
+    if ref.device != x.device:
+        return None
+    return rot_fp8, rot_scale
+
+
+def clear_prerot_moe_cache() -> None:
+    _PREROT_MOE_CACHE.clear()
+
+
+def _outlier_dev_tensor(outliers: tuple[int, ...], device):
+    if not outliers:
+        return None
+    key = (tuple(int(c) for c in outliers), str(device))
+    t = _OUTLIER_DEV_CACHE.get(key)
+    if t is None:
+        import torch
+
+        t = torch.tensor(key[0], dtype=torch.int32, device=device)
+        _OUTLIER_DEV_CACHE[key] = t
+    return t
+
+
+def _resolve_scalar_bits(bit_tables, up_bits: int | None, down_bits: int | None) -> tuple[int, int]:
+    if up_bits is not None and down_bits is not None:
+        return int(up_bits), int(down_bits)
+    key = (int(bit_tables[0].data_ptr()), int(bit_tables[1].data_ptr()))
+    cached = _BIT_SCALAR_CACHE.get(key)
+    if cached is not None:
+        return cached
+    # kernels.build_mixedk_bit_tables stores 2 * bits (half-bit units) in each table entry.
+    pair = (int(bit_tables[0][0].item()) // 2, int(bit_tables[1][0].item()) // 2)
+    _BIT_SCALAR_CACHE[key] = pair
+    return pair
+
+
+def _is_shared_up_suh(up_suh_ptrs, experts: int, hidden: int, device) -> bool:
+    key = (int(up_suh_ptrs.data_ptr()), experts, hidden)
+    cached = _SHARED_UP_SUH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    import torch
+
+    if os.environ.get("SPARK_ERGO_MOE_V4", "0") == "1":
+        lib = _load_grouped_prefill_fp8_v4_lib()
+        fn = lib.spark_ergo_grouped_prefill_fp8_v4_suh_all_equal
+    elif os.environ.get("SPARK_ERGO_MOE_V3", "0") == "1":
+        lib = _load_grouped_prefill_fp8_v3_lib()
+        fn = lib.spark_ergo_grouped_prefill_fp8_v3_suh_all_equal
+    else:
+        lib = _load_grouped_prefill_fp8_v2_lib()
+        fn = lib.spark_ergo_grouped_prefill_fp8_v2_suh_all_equal
+    flag = torch.zeros(1, dtype=torch.int32, device=device)
+    with torch.cuda.device(device):
+        err = fn(
+            up_suh_ptrs.data_ptr(), experts, hidden, flag.data_ptr(), torch.cuda.current_stream(device).cuda_stream
+        )
+    if err is not None:
+        raise RuntimeError(f"suh_all_equal failed: {err.decode()}")
+    ok = int(flag.item()) == 0
+    _SHARED_UP_SUH_CACHE[key] = ok
+    return ok
 
 
 def _load_grouped_prefill_fp8():
@@ -214,6 +396,131 @@ def fp8_b128_final_rmsnorm_combine(
         raise RuntimeError(f"fp8_b128_final_rmsnorm_combine failed: {error.decode()}")
 
 
+def grouped_prefill_fp8_tp4_pack_v3(
+    x, topk_ids, up_ptrs, down_ptrs, bit_tables, inter_size, mul1, up_inv_scale_sq, out_pack,
+    *, out_fmt: int = 0, outliers: tuple[int, ...] = (), up_bits: int | None = None, down_bits: int | None = None,
+) -> None:
+    """Single-call SM121 FP8-MMA grouped EXL3 prefill v3 (scalar bits, fine M, lead2, direct FP8B128 or NVFP4B16E8)."""
+    import torch
+
+    rows, hidden = x.shape
+    top_k = int(topk_ids.shape[1])
+    if rows == 0 or top_k == 0:
+        return
+    if mul1:
+        raise ValueError("grouped_prefill_fp8_tp4_pack_v3 supports mcg codebook only (mul1=False)")
+    stride_slots = int(out_pack.shape[1])
+    experts = int(up_ptrs[0].numel())
+    device = x.device
+    ids = topk_ids.to(torch.int32).contiguous()
+    lib_v3 = _load_grouped_prefill_fp8_v3_lib()
+    v3_flags = int(os.environ.get("SPARK_ERGO_MOE_V3_FLAGS", "59") or 59)  # SHARED|EVICT|BAL|FINE|LEAD2
+    max_rows = int(os.environ.get("SPARK_ERGO_MOE_V3_MAX_ROWS", "96") or 96)
+    if (v3_flags & 1) and not _is_shared_up_suh(up_ptrs[1], experts, hidden, device):
+        v3_flags &= ~1
+    shared_flag = 1 if (v3_flags & 1) else 0
+    ws_bytes = int(
+        lib_v3.spark_ergo_grouped_prefill_fp8_v3_workspace_bytes(
+            rows, top_k, experts, hidden, inter_size, max_rows, shared_flag
+        )
+    )
+    ws_buf = _workspace("moe_v3_ws", (ws_bytes,), torch.uint8, device)
+    k_up, k_down = _resolve_scalar_bits(bit_tables, up_bits, down_bits)
+    prerot = lookup_prerot_moe(x) if shared_flag else None
+    if prerot is not None:
+        rot_fp8_in, rot_scales_in = prerot
+        x_ptr = None
+        rot_ptr = rot_fp8_in.data_ptr()
+        rot_s_ptr = rot_scales_in.data_ptr()
+    else:
+        x_bf16 = x.to(torch.bfloat16).contiguous()
+        x_ptr = x_bf16.data_ptr()
+        rot_ptr = None
+        rot_s_ptr = None
+    ol_tuple = tuple(int(c) for c in outliers) if out_fmt == 4 else ()
+    ol_dev = _outlier_dev_tensor(ol_tuple, device)
+    with torch.cuda.device(device):
+        stream = torch.cuda.current_stream(device)
+        error = lib_v3.spark_ergo_grouped_prefill_fp8_tp4_v3(
+            x_ptr, ids.data_ptr(),
+            rows, top_k, experts, hidden, inter_size, stride_slots,
+            up_ptrs[0].data_ptr(), up_ptrs[1].data_ptr(), up_ptrs[2].data_ptr(), k_up,
+            down_ptrs[0].data_ptr(), down_ptrs[1].data_ptr(), down_ptrs[2].data_ptr(), k_down,
+            up_inv_scale_sq.data_ptr() if up_inv_scale_sq is not None else None,
+            rot_ptr, rot_s_ptr,
+            ws_buf.data_ptr(), ws_bytes,
+            out_pack.data_ptr(), int(out_fmt),
+            ol_dev.data_ptr() if ol_dev is not None else None, len(ol_tuple),
+            v3_flags, max_rows, 15,
+            stream.cuda_stream,
+        )
+    if error is not None:
+        raise RuntimeError(f"SM121 FP8 grouped prefill v3 failed: {error.decode()}")
+
+
+def grouped_prefill_fp8_tp4_pack_v4(
+    x, topk_ids, up_ptrs, down_ptrs, bit_tables, inter_size, mul1, up_inv_scale_sq, out_pack,
+    *, out_fmt: int = 0, outliers: tuple[int, ...] = (), up_bits: int | None = None, down_bits: int | None = None,
+) -> None:
+    """Single-call SM121 FP8-MMA grouped EXL3 prefill v4 (N-loop DOWN_N512/N256 + optional interleaved DQ)."""
+    import torch
+
+    rows, hidden = x.shape
+    top_k = int(topk_ids.shape[1])
+    if rows == 0 or top_k == 0:
+        return
+    if mul1:
+        raise ValueError("grouped_prefill_fp8_tp4_pack_v4 supports mcg codebook only (mul1=False)")
+    stride_slots = int(out_pack.shape[1])
+    experts = int(up_ptrs[0].numel())
+    device = x.device
+    ids = topk_ids.to(torch.int32).contiguous()
+    lib_v4 = _load_grouped_prefill_fp8_v4_lib()
+    # Default 147 = SHARED(1) | EVICT(2) | FINE(16) | DOWN_N512(128); 403 adds INTERLEAVE_DQ(256).
+    v4_flags = int(os.environ.get("SPARK_ERGO_MOE_V4_FLAGS", "147") or 147)
+    max_rows = int(os.environ.get("SPARK_ERGO_MOE_V4_MAX_ROWS", "128") or 128)
+    if (v4_flags & 1) and not _is_shared_up_suh(up_ptrs[1], experts, hidden, device):
+        v4_flags &= ~1
+    shared_flag = 1 if (v4_flags & 1) else 0
+    ws_bytes = int(
+        lib_v4.spark_ergo_grouped_prefill_fp8_v4_workspace_bytes(
+            rows, top_k, experts, hidden, inter_size, max_rows, v4_flags
+        )
+    )
+    ws_buf = _workspace("moe_v4_ws", (ws_bytes,), torch.uint8, device)
+    k_up, k_down = _resolve_scalar_bits(bit_tables, up_bits, down_bits)
+    prerot = lookup_prerot_moe(x) if shared_flag else None
+    if prerot is not None:
+        rot_fp8_in, rot_scales_in = prerot
+        x_ptr = None
+        rot_ptr = rot_fp8_in.data_ptr()
+        rot_s_ptr = rot_scales_in.data_ptr()
+    else:
+        x_bf16 = x.to(torch.bfloat16).contiguous()
+        x_ptr = x_bf16.data_ptr()
+        rot_ptr = None
+        rot_s_ptr = None
+    ol_tuple = tuple(int(c) for c in outliers) if out_fmt == 4 else ()
+    ol_dev = _outlier_dev_tensor(ol_tuple, device)
+    with torch.cuda.device(device):
+        stream = torch.cuda.current_stream(device)
+        error = lib_v4.spark_ergo_grouped_prefill_fp8_tp4_v4(
+            x_ptr, ids.data_ptr(),
+            rows, top_k, experts, hidden, inter_size, stride_slots,
+            up_ptrs[0].data_ptr(), up_ptrs[1].data_ptr(), up_ptrs[2].data_ptr(), k_up,
+            down_ptrs[0].data_ptr(), down_ptrs[1].data_ptr(), down_ptrs[2].data_ptr(), k_down,
+            up_inv_scale_sq.data_ptr() if up_inv_scale_sq is not None else None,
+            rot_ptr, rot_s_ptr,
+            ws_buf.data_ptr(), ws_bytes,
+            out_pack.data_ptr(), int(out_fmt),
+            ol_dev.data_ptr() if ol_dev is not None else None, len(ol_tuple),
+            v4_flags, max_rows, 15,
+            stream.cuda_stream,
+        )
+    if error is not None:
+        raise RuntimeError(f"SM121 FP8 grouped prefill v4 failed: {error.decode()}")
+
+
 def grouped_prefill_fp8_tp4_pack(
     x, topk_ids, up_ptrs, down_ptrs, bit_tables, inter_size, mul1, up_inv_scale_sq, out_pack,
     all_valid: bool = True,
@@ -234,6 +541,48 @@ def grouped_prefill_fp8_tp4_pack(
     experts = int(up_ptrs[0].numel())
     device = x.device
     ids = topk_ids.to(torch.int32).contiguous()
+    if all_valid and not mul1 and os.environ.get("SPARK_ERGO_MOE_V4", "0") == "1":
+        grouped_prefill_fp8_tp4_pack_v4(
+            x, ids, up_ptrs, down_ptrs, bit_tables, inter_size, mul1, up_inv_scale_sq, out_pack,
+            out_fmt=0, outliers=(),
+        )
+        return
+    if all_valid and not mul1 and os.environ.get("SPARK_ERGO_MOE_V3", "0") == "1":
+        grouped_prefill_fp8_tp4_pack_v3(
+            x, ids, up_ptrs, down_ptrs, bit_tables, inter_size, mul1, up_inv_scale_sq, out_pack,
+            out_fmt=0, outliers=(),
+        )
+        return
+    if all_valid and os.environ.get("SPARK_ERGO_MOE_V2", "0") == "1":
+        if rows == 0 or top_k == 0:
+            return
+        lib_v2 = _load_grouped_prefill_fp8_v2_lib()
+        v2_flags = int(os.environ.get("SPARK_ERGO_MOE_V2_FLAGS", "7") or 7)  # SHARED_UP_SUH | EVICT_FIRST | BLOCK_K64
+        max_rows = int(os.environ.get("SPARK_ERGO_MOE_V2_MAX_ROWS", "128") or 128)
+        if (v2_flags & 1) and not _is_shared_up_suh(up_ptrs[1], experts, hidden, device):
+            v2_flags &= ~1
+        shared_flag = 1 if (v2_flags & 1) else 0
+        ws_bytes = int(
+            lib_v2.spark_ergo_grouped_prefill_fp8_v2_workspace_bytes(
+                rows, top_k, experts, hidden, inter_size, max_rows, shared_flag
+            )
+        )
+        ws_buf = _workspace("moe_v2_ws", (ws_bytes,), torch.uint8, device)
+        x_bf16 = x.to(torch.bfloat16).contiguous()
+        with torch.cuda.device(device):
+            stream = torch.cuda.current_stream(device)
+            error = lib_v2.spark_ergo_grouped_prefill_fp8_tp4_v2(
+                x_bf16.data_ptr(), ids.data_ptr(),
+                rows, top_k, experts, hidden, inter_size, stride_slots,
+                *(t.data_ptr() for t in (*up_ptrs, bit_tables[0], *down_ptrs, bit_tables[1])),
+                up_inv_scale_sq.data_ptr() if up_inv_scale_sq is not None else None,
+                ws_buf.data_ptr(), ws_bytes,
+                out_pack.data_ptr(), int(bool(mul1)), v2_flags, max_rows, 15,
+                stream.cuda_stream,
+            )
+        if error is not None:
+            raise RuntimeError(f"SM121 FP8 grouped prefill v2 failed: {error.decode()}")
+        return
     flat_ids = ids.view(-1)
     if all_valid:
         num_valid = int(flat_ids.numel())
@@ -480,7 +829,12 @@ def _micro_chunk_plan(num_tokens: int, micro_chunk: int | None, rank: int, world
     >= 2048, else one chunk.
     """
     if micro_chunk is None:
-        micro_chunk = int(os.environ.get("SPARK_ERGO_FP8_PREFILL_MICRO_CHUNK") or 0) or (
+        bal_mc = None
+        if os.environ.get("SPARK_ERGO_PREFILL_BALANCED_CHUNKS", "0") == "1":
+            from spark_ergo.vllm_plugin.stage_c_nchunk import balanced_micro_chunk
+
+            bal_mc = balanced_micro_chunk(num_tokens)
+        micro_chunk = bal_mc or int(os.environ.get("SPARK_ERGO_FP8_PREFILL_MICRO_CHUNK") or 0) or (
             2048 if num_tokens >= 4096 else 1024 if num_tokens >= 2048 else num_tokens
         )
     mult = 2 * world_size
@@ -528,14 +882,48 @@ def linear_apply_into(layer, x, rows_total: int, lo: int, ws=None):
     return ws
 
 
-def tp4_allreduce_rows_async(ws, lo: int, hi: int, group=None, rank: int | None = None, world_size: int | None = None):
+def tp4_allreduce_rows_async(
+    ws, lo: int, hi: int, group=None, rank: int | None = None, world_size: int | None = None,
+    *, allow_packed: bool = False,
+):
     """Queue an in-place TP4 AllReduce of `ws[lo:hi]` on the ring comm stream, after all main-stream work queued so
-    far. Returns the comm-stream event a reader of those rows waits on.
+    far. Returns the comm-stream event a reader of those rows waits on (or `(event, PackedRows)` when `allow_packed`
+    and `SPARK_ERGO_RING_V3=1` + `SPARK_ERGO_ZERO_UNPACK_AG=1` apply).
 
     The caller makes sure the comm stream is done with earlier users of `ws` before main rewrites it.
     """
     import torch
     import torch.distributed as dist
+
+    wo_wire = os.environ.get("SPARK_ERGO_WO_AR_WIRE", "").strip().lower()
+    if (
+        wo_wire in ("fp8b128", "fp8b128h", "int6b64", "nvfp4b16", "nvfp4b16e8", "nvfp4b32")
+        and ws.dtype == torch.bfloat16
+        and ws.ndim == 2
+        and ws.shape[1] % 1024 == 0
+        and tuple(ws.stride()) == (int(ws.shape[1]), 1)
+    ):
+        if os.environ.get("SPARK_ERGO_RING_V3", "0") == "1" or wo_wire in ("nvfp4b16e8", "nvfp4b32"):
+            want_packed = (
+                allow_packed
+                and os.environ.get("SPARK_ERGO_ZERO_UNPACK_AG", "0") == "1"
+                and os.environ.get("SPARK_ERGO_FUSED_RESIDUAL_NORM_V2", "0") == "1"
+                and wo_wire in ("fp8b128", "fp8b128h")
+            )
+            if os.environ.get("SPARK_ERGO_RDMA_RING", "0") == "1":
+                from spark_ergo.vllm_plugin.prefill_rdma_ring import tp4_allreduce_rows_async_rdma
+
+                return tp4_allreduce_rows_async_rdma(
+                    ws, lo, hi, group, rank, world_size, return_packed=want_packed
+                )
+            from spark_ergo.vllm_plugin.prefill_comm_v3 import tp4_allreduce_rows_async_v3
+
+            return tp4_allreduce_rows_async_v3(
+                ws, lo, hi, group, rank, world_size, return_packed=want_packed
+            )
+        from spark_ergo.vllm_plugin.prefill_comm_v2 import tp4_allreduce_rows_async_v2
+
+        return tp4_allreduce_rows_async_v2(ws, lo, hi, group, rank, world_size)
 
     group, _ = _tp_ring(group, rank, world_size)
     main = torch.cuda.current_stream(ws.device)
@@ -614,8 +1002,9 @@ def grouped_prefill_fp8_tp4_pipelined(
     if num_tokens == 0:
         return (out, []) if defer_tail_wait else out
     plan = _micro_chunk_plan(num_tokens, micro_chunk, rank)
-    n_slots = min(2, len(plan))
-    slot_rows = plan[0][2]  # the first micro-chunk is the largest
+    max_slots = int(os.environ.get("SPARK_ERGO_PREFILL_PACK_SLOTS", "2") or 2)
+    n_slots = min(max(2, max_slots), len(plan))
+    slot_rows = max(p[2] for p in plan)
     chunk_max = slot_rows // 4
     row_bytes = fp8_b128_row_bytes(hidden)
     expert_scale = expert_norm_scale.to(torch.float32).contiguous()

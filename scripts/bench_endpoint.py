@@ -124,7 +124,7 @@ def _bench_concurrency(
             if d > 0:
                 spec_delta[k] = round(d, 2)
 
-    return {
+    result: dict[str, Any] = {
         "concurrency": concurrency,
         "max_tokens": max_tokens,
         "wall_s": round(wall_s, 3),
@@ -135,6 +135,12 @@ def _bench_concurrency(
         "spec_metrics_delta": spec_delta,
         "requests": results,
     }
+    drafts = spec_delta.get("vllm:spec_decode_num_drafts_total", 0.0)
+    if drafts > 0:
+        accepted = spec_delta.get("vllm:spec_decode_num_accepted_tokens_total", 0.0)
+        result["ms_per_step"] = round((wall_s - mean_ttft) * 1000 / (drafts / concurrency), 2)
+        result["tokens_per_step"] = round(1.0 + accepted / drafts, 2)
+    return result
 
 
 def _bench_prefill(
@@ -178,10 +184,13 @@ def main() -> int:
         c = int(c_str)
         r = _bench_concurrency(args.base_url, args.model, c, args.decode_tokens)
         decode_runs.append(r)
+        step_metrics = ""
+        if "ms_per_step" in r:
+            step_metrics = f"  {r['ms_per_step']} ms/step  {r['tokens_per_step']} tok/step"
         print(
             f"[decode c={c}] agg={r['aggregate_tok_s']} tok/s  "
             f"per_req={r['mean_per_req_decode_tok_s']} tok/s  "
-            f"ttft={r['mean_ttft_s']}s  wall={r['wall_s']}s  spec={r['spec_metrics_delta']}",
+            f"ttft={r['mean_ttft_s']}s  wall={r['wall_s']}s  spec={r['spec_metrics_delta']}{step_metrics}",
             flush=True,
         )
 

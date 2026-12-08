@@ -9,6 +9,8 @@ launch, replacing the reshape/pow/mean/rsqrt/mul chains of both norms.
 Both are CUDAGraph-safe: no host syncs, only Triton launches (plus `cutlass_scaled_mm`).
 """
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -114,7 +116,13 @@ def shared_down_proj_from_preact(layer, preact: torch.Tensor) -> torch.Tensor:
     w, w_scale = layer.weight, layer.weight_scale
     m, k = x.shape
     n = w.shape[1]
-    if use_torch_scaled_mm(layer.quant_method.scaled_mm_mode, m, k, n):
+    want_tsm = use_torch_scaled_mm(layer.quant_method.scaled_mm_mode, m, k, n) or (
+        os.environ.get("SPARK_ERGO_DENSE_M2736_OPT", "0") == "1"
+        and k == 2048
+        and n == 8192
+        and m >= 2048
+    )
+    if want_tsm:
         out = torch._scaled_mm(q, w, scale_a=scale, scale_b=w_scale, out_dtype=preact.dtype)
     else:
         out = ops.cutlass_scaled_mm(q, w, scale, w_scale, out_dtype=preact.dtype)
