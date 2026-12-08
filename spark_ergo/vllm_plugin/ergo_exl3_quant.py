@@ -29,6 +29,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 
+from spark_ergo.vllm_plugin import fp8_gemv_sm121
 from spark_ergo.vllm_plugin.ergoq_loader import (
     parse_ergoq_quant_config,
     resolve_bits_for_prefix,
@@ -50,6 +51,38 @@ _FP8_DENSE_SUFFIXES = (
     ".feed_forward.shared_up_proj",
     ".feed_forward.shared_down_proj",
 )
+
+
+# Tiny prefill-only cache mapping (data_ptr, shape) -> (src_tensor_ref, q_fp8, scale)
+# so fused_residual_norm_fp8 can pass pre-quantized FP8 activations straight into wqkv / shared_up
+# without modifying upstream vLLM Attention.forward. Holding src_tensor_ref prevents allocator reuse.
+_PREQUANT_FP8_CACHE: dict[tuple[int, tuple[int, int]], tuple[Any, Any, Any]] = {}
+
+
+def register_prequant_fp8(src_bf16: torch.Tensor, q_fp8: torch.Tensor, scale: torch.Tensor) -> None:
+    if len(_PREQUANT_FP8_CACHE) >= 4:
+        _PREQUANT_FP8_CACHE.clear()
+    _PREQUANT_FP8_CACHE[(int(src_bf16.data_ptr()), tuple(src_bf16.shape))] = (
+        src_bf16,
+        q_fp8,
+        scale,
+    )
+
+
+def lookup_prequant_fp8(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+    if not _PREQUANT_FP8_CACHE:
+        return None
+    entry = _PREQUANT_FP8_CACHE.get((int(x_2d.data_ptr()), tuple(x_2d.shape)))
+    if entry is None:
+        return None
+    ref, q_fp8, scale = entry
+    if ref.device != x_2d.device:
+        return None
+    return q_fp8, scale
+
+
+def clear_prequant_fp8_cache() -> None:
+    _PREQUANT_FP8_CACHE.clear()
 
 
 def use_torch_scaled_mm(mode: str, m: int, k: int, n: int) -> bool:
@@ -87,9 +120,13 @@ def fp8_per_token_linear_method_cls() -> type:
         applies row-wise (M, 1) x column-wise (1, N) scales.
         """
 
-        def __init__(self, scaled_mm_mode: str = "0") -> None:
+        # Largest M routed to the SM121 W8A16 GEMV; 0 disables it.
+        gemv_max_m = 0
+
+        def __init__(self, scaled_mm_mode: str = "0", gemv_max_m: int = 0) -> None:
             super().__init__()
             self.scaled_mm_mode = scaled_mm_mode
+            self.gemv_max_m = gemv_max_m
 
         def process_weights_after_loading(self, layer: nn.Module) -> None:
             if getattr(layer, "_already_called_process_weights_after_loading", False):
@@ -113,18 +150,116 @@ def fp8_per_token_linear_method_cls() -> type:
             A contiguous 2D `[M, N]` `out` of the input dtype on the CUTLASS path gets the GEMM
             written straight into it (e.g. a row slice of a persistent buffer): no temporary and
             no device-to-device copy. Any other `out` gets the normal result copied in.
+
+            With `gemv_max_m > 0`, BF16 batches of at most that many rows take the SM121
+            W8A16 GEMV instead: BF16 activations, no activation quantization.
             """
             w_t, w_scale = layer.weight, layer.weight_scale
             x_2d = x.reshape(-1, x.shape[-1]).contiguous()
-            q_x, x_scale = ops.scaled_fp8_quant(x_2d, use_per_token_if_dynamic=True)
             m, k = x_2d.shape
             n = w_t.shape[1]
-            if use_torch_scaled_mm(self.scaled_mm_mode, m, k, n):
+            if m <= self.gemv_max_m and fp8_gemv_sm121.supports(
+                x_2d, w_t, w_scale, bias, self.gemv_max_m
+            ):
+                if (
+                    out is not None
+                    and out.dtype == x.dtype
+                    and out.is_contiguous()
+                    and out.numel() == m * n
+                    and out.device == x.device
+                ):
+                    fp8_gemv_sm121.fp8_gemv_sm121(x_2d, w_t, w_scale, bias, out=out.view(m, n))
+                    return out
+                y = fp8_gemv_sm121.fp8_gemv_sm121(x_2d, w_t, w_scale, bias)
+                y = y.reshape(*x.shape[:-1], n)
+                if out is None:
+                    return y
+                out.copy_(y)
+                return out
+            pre = (
+                lookup_prequant_fp8(x_2d)
+                if m >= 256 and os.environ.get("SPARK_ERGO_FUSED_NORM_QUANT_CHAIN", "0") == "1"
+                else None
+            )
+            if pre is not None:
+                q_x, x_scale = pre
+            else:
+                q_x, x_scale = ops.scaled_fp8_quant(x_2d, use_per_token_if_dynamic=True)
+            dense_opt = (
+                os.environ.get("SPARK_ERGO_DENSE_M2736_OPT", "0") == "1"
+                and m >= 1024
+                and x.dtype in (torch.bfloat16, torch.float16)
+                and k % 16 == 0
+                and n % 16 == 0
+                and hasattr(getattr(torch.ops, "_C", None), "cutlass_scaled_mm")
+            )
+            split_m = int(os.environ.get("SPARK_ERGO_CUTLASS_SPLIT_M", "0") or 0)
+            want_tsm = use_torch_scaled_mm(self.scaled_mm_mode, m, k, n)
+            split_bounds: list[tuple[int, int]] | None = None
+            if dense_opt:
+                if k >= 8192 and n >= 2560:
+                    if m > 2048:
+                        n_parts = (m + 2047) // 2048
+                        step = (((m + n_parts - 1) // n_parts) + 15) // 16 * 16
+                        split_bounds = [(s_i, min(s_i + step, m)) for s_i in range(0, m, step)]
+                        want_tsm = False
+                    else:
+                        want_tsm = True
+                elif k == 2048 and n == 8192 and m >= 2048:
+                    want_tsm = True
+                elif k == 8192 and n == 2048:
+                    if 2400 <= m <= 2900:
+                        split_bounds = [(s_i, min(s_i + 2048, m)) for s_i in range(0, m, 2048)]
+                        want_tsm = False
+                    elif m >= 3600:
+                        want_tsm = True
+            elif (
+                split_m >= 512
+                and m > split_m
+                and k >= 8192
+                and n >= 2560
+                and x.dtype in (torch.bfloat16, torch.float16)
+                and k % 16 == 0
+                and n % 16 == 0
+                and hasattr(getattr(torch.ops, "_C", None), "cutlass_scaled_mm")
+            ):
+                split_bounds = [(s_i, min(s_i + split_m, m)) for s_i in range(0, m, split_m)]
+            if want_tsm:
+                if (
+                    dense_opt
+                    and bias is None
+                    and out is not None
+                    and out.shape == (m, n)
+                    and out.is_contiguous()
+                    and out.dtype == x.dtype
+                ):
+                    torch._scaled_mm(
+                        q_x, w_t, scale_a=x_scale, scale_b=w_scale, out_dtype=x.dtype, out=out
+                    )
+                    return out
                 y = torch._scaled_mm(
                     q_x, w_t, scale_a=x_scale, scale_b=w_scale, out_dtype=x.dtype
                 )
                 if bias is not None:
                     y = y + bias
+            elif split_bounds is not None:
+                dest = (
+                    out
+                    if (
+                        out is not None
+                        and out.shape == (m, n)
+                        and out.is_contiguous()
+                        and out.dtype == x.dtype
+                    )
+                    else torch.empty((m, n), dtype=x.dtype, device=x.device)
+                )
+                for s_i, e_i in split_bounds:
+                    torch.ops._C.cutlass_scaled_mm(
+                        dest[s_i:e_i], q_x[s_i:e_i], w_t, x_scale[s_i:e_i], w_scale, bias
+                    )
+                if out is not None and dest.data_ptr() == out.data_ptr():
+                    return out
+                y = dest
             elif (
                 out is not None
                 and out.shape == (m, n)
@@ -370,6 +505,12 @@ class ErgoExl3Config(QuantizationConfig):
         self.fp8_dense = self.routed_only and os.environ.get("SPARK_ERGO_FP8_DENSE") == "1"
         self.fp8_dense_per_token = os.environ.get("SPARK_ERGO_FP8_DENSE_PER_TOKEN", "1") == "1"
         self.fp8_dense_scaled_mm = os.environ.get("SPARK_ERGO_FP8_DENSE_TORCH_SCALED_MM", "0")
+        # Opt-in SM121 W8A16 GEMV for decode-sized batches (M <= ..._MAX_M, at most 16).
+        self.fp8_dense_gemv_max_m = (
+            min(int(os.environ.get("SPARK_ERGO_SM121_FP8_GEMV_MAX_M", "16")), fp8_gemv_sm121.MAX_M)
+            if os.environ.get("SPARK_ERGO_SM121_FP8_GEMV", "0") == "1"
+            else 0
+        )
 
     def get_name(self) -> str:
         return "exl3"
@@ -403,7 +544,9 @@ class ErgoExl3Config(QuantizationConfig):
                 if not self.fp8_dense or not prefix.endswith(_FP8_DENSE_SUFFIXES):
                     return UnquantizedLinearMethod()
                 if self.fp8_dense_per_token:
-                    return fp8_per_token_linear_method_cls()(self.fp8_dense_scaled_mm)
+                    return fp8_per_token_linear_method_cls()(
+                        self.fp8_dense_scaled_mm, self.fp8_dense_gemv_max_m
+                    )
                 from vllm.model_executor.layers.quantization.online.fp8 import (
                     Fp8PerTensorOnlineLinearMethod,
                 )

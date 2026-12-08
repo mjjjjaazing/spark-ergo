@@ -8,7 +8,7 @@ import unittest
 
 from spark_ergo.config import load_cluster_config
 from spark_ergo.vllm_plugin.dspark_adaptive import (
-    LONG_CHAT_CURVES,
+    ASIDE_CHAT,
     CODE_CURVE,
     DSPARK_BLOCK_SIZE,
     GB10Timing,
@@ -94,7 +94,7 @@ class TestStepModel(unittest.TestCase):
 class TestAcceptanceCurves(unittest.TestCase):
     def test_tokens_per_step_matches_reported_lengths(self) -> None:
         self.assertAlmostEqual(tokens_per_step(CODE_CURVE, 7), 5.93, places=9)
-        for (curve, _), want in zip(LONG_CHAT_CURVES, (3.19, 3.564, 2.79, 4.246)):
+        for (curve, _), want in zip(ASIDE_CHAT, (3.19, 3.564, 2.79, 4.246)):
             self.assertAlmostEqual(tokens_per_step(curve, 7), want, places=9)
         with self.assertRaises(ValueError):
             tokens_per_step(CODE_CURVE, 8)
@@ -105,7 +105,7 @@ class TestAcceptanceCurves(unittest.TestCase):
         self.assertLess(abs(pred / 45.1 - 1), 0.01)  # measured 42.8-45.1 tok/s
 
     def test_live_calibration_reproduces_measured_tok_s(self) -> None:
-        for curve, meas in LONG_CHAT_CURVES:
+        for curve, meas in ASIDE_CHAT:
             live = GB10Timing(fixed_ms_long=implied_step_ms(curve, meas) - GB10Timing().routed_ms_k7)
             self.assertAlmostEqual(predict_tok_s(curve, 7, LONG, timing=live), meas, places=9)
 
@@ -115,16 +115,16 @@ class TestAcceptanceCurves(unittest.TestCase):
         self.assertEqual(list(tput), list(range(1, 8)))
         self.assertEqual([tput[k] for k in range(1, 8)], sorted(tput.values()))
 
-    def test_optimal_k_long_chat(self) -> None:
+    def test_optimal_k_aside_chat(self) -> None:
         bests = []
-        for curve, meas in LONG_CHAT_CURVES:
+        for curve, meas in ASIDE_CHAT:
             live = GB10Timing(fixed_ms_long=implied_step_ms(curve, meas) - GB10Timing().routed_ms_k7)
             for timing in (GB10Timing(), live):
                 k, tput = optimal_k_for_acceptance(curve, LONG, timing=timing)
                 bests.append(k)
                 self.assertGreaterEqual(tput[5], tput[7] * 0.985)  # K=5 never loses >1.5% to K=7
         self.assertEqual(bests, [4, 5, 4, 4, 4, 4, 6, 6])
-        mean_curve = [sum(c[i] for c, _ in LONG_CHAT_CURVES) / 4 for i in range(7)]
+        mean_curve = [sum(c[i] for c, _ in ASIDE_CHAT) / 4 for i in range(7)]
         self.assertEqual(optimal_k_for_acceptance(mean_curve, LONG)[0], 5)
 
     def test_report_runs(self) -> None:
@@ -143,7 +143,7 @@ class TestGeometricFit(unittest.TestCase):
 
     def test_fit_tracks_measured_curves(self) -> None:
         # Geometric extrapolation from 4 observed positions predicts the 7-position total within 12%.
-        for curve in [CODE_CURVE] + [c for c, _ in LONG_CHAT_CURVES]:
+        for curve in [CODE_CURVE] + [c for c, _ in ASIDE_CHAT]:
             alpha = fit_geometric_alpha(sum(curve[:4]), 4)
             self.assertLess(abs(sum(geometric_rates(alpha, 7)) / sum(curve) - 1), 0.12)
 
@@ -173,14 +173,14 @@ class TestAdaptiveKController(unittest.TestCase):
         self.assertTrue(set(ks) <= {4, 5, 7})
 
     def test_chat_drops_from_7(self) -> None:
-        for i, (curve, _) in enumerate(LONG_CHAT_CURVES[:3]):
+        for i, (curve, _) in enumerate(ASIDE_CHAT[:3]):
             ctrl = AdaptiveKController((4, 5, 7), context_len=LONG)
             ks = _drive(ctrl, curve, 3000, seed=i)
             self.assertIn(ks[-1], (4, 5), f"window {i + 1}")
 
     def test_hysteresis_limits_switching(self) -> None:
         # Window 4 sits on the K5/K7 boundary: no hysteresis flaps, 3% margin holds still.
-        curve = LONG_CHAT_CURVES[3][0]
+        curve = ASIDE_CHAT[3][0]
         flappy = AdaptiveKController((4, 5, 7), context_len=LONG, min_gain=0.0, decision_interval=1, ema_beta=0.2)
         stable = AdaptiveKController((4, 5, 7), context_len=LONG)
         switches = lambda ks: sum(a != b for a, b in zip(ks, ks[1:]))
@@ -209,7 +209,7 @@ class TestAdaptiveKController(unittest.TestCase):
 
 class TestBatchSizeSchedule(unittest.TestCase):
     def test_schedule_shape(self) -> None:
-        sched = num_speculative_tokens_per_batch_size(LONG_CHAT_CURVES[0][0], 8, (4, 5, 7), LONG)
+        sched = num_speculative_tokens_per_batch_size(ASIDE_CHAT[0][0], 8, (4, 5, 7), LONG)
         self.assertEqual(sched[0][0], 1)
         self.assertEqual(sched[-1][1], 8)
         self.assertEqual(sched[0][2], 4)

@@ -2,7 +2,7 @@
 
 High-throughput vLLM + EXL3 serving stack for **Amazon Ergo (1.1T MoE, 55B active)** on **4× NVIDIA DGX Spark (GB10 / `sm_121a`)** over switchless dual-ConnectX-7 200 GbE RoCE (`ring4`).
 
-![Amazon Ergo 1.1T on 4x NVIDIA DGX Spark Benchmarks](docs/benchmarks-4x-spark.png)
+![Amazon Ergo 1.1T on 4x NVIDIA DGX Spark — 24h Update Overview](docs/spark-ergo-v2-overview.png)
 
 Built for production OpenAI-compatible serving with full `vLLM` continuous batching, automatic prefix caching, native Ergo tool-calling and reasoning parsers, `K=7` full-vocab DSpark speculative decoding, and custom SM121 CUDA/Triton kernels.
 
@@ -12,28 +12,30 @@ Built for production OpenAI-compatible serving with full `vLLM` continuous batch
 
 ## Verified 4× DGX Spark Performance (`tp4-ring-exl3-250`)
 
-![Amazon Ergo DeepSWE and 76K Cold Prefill Speed](docs/ergo-deepswe-and-speed.png)
+![Amazon Ergo 1.1T on 4x NVIDIA DGX Spark Benchmarks](docs/benchmarks-4x-spark.png)
 
 Measured live on 4× DGX Spark running [`Mia-AiLab/Ergo-1.1T-EXL3-4x-DGX-Sparks`](https://huggingface.co/Mia-AiLab/Ergo-1.1T-EXL3-4x-DGX-Sparks) (2.50 bpw `mcg` EXL3, TP4 sharded) + [`HawkBearPig/Ergo-dspark-EXL3-4bit`](https://huggingface.co/HawkBearPig/Ergo-dspark-EXL3-4bit) (`K=7`, BF16 draft KV pool) + `8 GiB/rank` unified FP8 target KV cache:
 
 | Workload | `spark-ergo` (vLLM + EXL3 2.50 bpw + `K=7` DSpark) | Notes |
 |---|---:|---|
-| **Cold prefill (`2K`)** | **`963–1,037 tok/s`** (`1.59–1.71s`) | Zero-copy per-token FP8 dense + FP8-MMA MoE |
-| **Cold prefill (`6.5K`)** | **`1,185–1,248 tok/s`** (`5.21s` warm JIT) | Stage C cross-layer overlap active |
-| **Cold prefill (`38–40K`)** | **`1,164–1,239 tok/s`** (`30.9–33.4s`) | 5× `mc=4096` ping-pong Ring-FP8-RS chunks |
-| **Cold prefill (`75–80K`)** | **`1,184–1,198 tok/s`** (`63.6–64.3s`) | `~2.5×` faster than public 4× Spark cold prefill baselines |
-| **Warm chat (`76K` cached prefix, `128` tok)** | **`30.9 tok/s`** (`0.72s` TTFT, `4.83s` wall) | Automatic prefix caching, zero sliding-window eviction |
-| **Decode (`c=1`)** | **`38.8–43.2 tok/s`** | SM121 `decode_moe_sm121` CUDA graphs + `K=7` DSpark |
-| **Decode (`c=2`)** | **`51.7–57.7 tok/s`** aggregate | Continuous batching + Sparknet one-shot collectives |
-| **Decode (`c=4`)** | **`77.7–93.7 tok/s`** aggregate | SM121 SW-2D Triton attention + decode RS+AG |
-| **Decode (`c=8`)** | **`111.0–131.4 tok/s`** aggregate | Full `T=64` CUDAGraph-captured verification |
-| **Frozen quality gate (`./bin/spark-ergo eval`)** | **`6/6` pass, `100%` tools, `0` det diffs** | Verified across consecutive warm passes |
-| **Host RAM headroom** | **`10–12 GiB` available / node** | `status=running`, `0` OOMs, `0` restarts |
+| **Cold prefill (`1.6K`)** | **`1,304 tok/s`** (`1.26s`) | `+30%` over initial release (`963–1,037 tok/s`) |
+| **Cold prefill (`4.1K`)** | **`1,693 tok/s`** (`2.43s`) | Stage C N-chunk + zero-SM RDMA ring |
+| **Cold prefill (`8.2K`)** | **`1,774–1,867 tok/s`** (`4.40–4.64s`) | Faster at `8.2K` than initial release was at `6.5K` (`5.21s`) |
+| **Cold prefill (`30K`)** | **`1,945–1,982 tok/s`** (`15.20–15.49s`) | **`+64%`** over initial release (`~1,193 tok/s`, `25.3s`) |
+| **Cold prefill (`60K`)** | **`1,796–1,865 tok/s`** (`32.29–33.53s`) | Custom `sm_121a` CUDA FP8 flash prefill attention (`145 TF`) |
+| **Cold prefill (`100K`)** | **`1,803–1,845 tok/s`** (`54.09–55.36s`) | **`-37s` (`-41%`)** cold TTFT vs initial release (`91.2s`) |
+| **Warm chat (`100K` cached prefix)** | **`26.8–30.9 tok/s`** (`0.28s` TTFT) | Automatic prefix caching, zero sliding-window eviction |
+| **Decode (`c=1`)** | **`44.9 tok/s`** (128-tok) / **`48.5 tok/s`** (512-tok code) | **`112–113 ms/step`** (`-16%` step latency vs `133 ms` initial release) |
+| **Decode (`c=2`)** | **`56.7 tok/s`** aggregate | Continuous batching + Sparknet one-shot `ReduceScatter` |
+| **Decode (`c=4`)** | **`92.0–97.0 tok/s`** aggregate | `192 ms/step` warm, SM121 `decode_moe` v4 + `fp8_gemv_sm121` |
+| **Decode (`c=8`)** | **`116.6–126.4 tok/s`** aggregate | `287 ms/step` full `T=64` CUDAGraph-captured verification |
+| **Frozen quality gate (`./bin/spark-ergo eval`)** | **`6/6` pass, `100%` tools, `0` det diffs** | Verified across consecutive warm passes; diverse `3.7K`-tok KL `0.043` |
+| **Host RAM headroom** | **`4.7–6.5 GiB` available / node** (`<= 112 GiB` cap) | `status=running`, `0` OOMs, `0` restarts, `0` Xids |
 
 ### How This Compares to Native C++ (`dgpp`) on 4× DGX Spark
-- **Cold prefill (`2K–77K`):** `spark-ergo` is **`1.8×–2.6×` faster** (`~1,184–1,248 tok/s` vs `~470–550 tok/s`, cutting a 76K cold prefill from `~2m 45s` down to `~64s`).
-- **Concurrent serving (`c=4`, `c=8`) & OpenAI API:** `spark-ergo` leads on multi-request aggregate throughput (`up to 93.7 tok/s` at `c=4`, `up to 131.4 tok/s` at `c=8`) while providing standard vLLM OpenAI endpoints, prefix caching, reasoning parsing, and strict function calling.
-- **Single-stream `c=1` peak code decode:** Bare-metal C++ `dgpp` still edges out peak single-stream code decode (`~45–52 tok/s` vs our `~39–43 tok/s`) due to zero Python runner overhead.
+- **Cold prefill (`1.6K–100K`):** `spark-ergo` is **`2.5×–3.9×` faster** (`1,774–1,982 tok/s` vs `~470–550 tok/s`, cutting a 100K cold prefill from `>3m` down to `54s`).
+- **Concurrent serving (`c=4`, `c=8`) & OpenAI API:** `spark-ergo` leads on multi-request aggregate throughput (`92–97 tok/s` at `c=4`, `117–126 tok/s` at `c=8`) while providing standard vLLM OpenAI endpoints, prefix caching, reasoning parsing, and strict function calling.
+- **Single-stream `c=1` decode:** With `112–113 ms/step` (`44.9–48.5 tok/s`), `spark-ergo` now matches bare-metal C++ `dgpp` (`~45–52 tok/s`) on single-stream code decode.
 
 ---
 
@@ -41,13 +43,12 @@ Measured live on 4× DGX Spark running [`Mia-AiLab/Ergo-1.1T-EXL3-4x-DGX-Sparks`
 
 ![SM121 Kernel Pipeline and 4x DGX Spark UMA Architecture](docs/architecture-4x-spark.png)
 
-- **SM121 EXL3 Decode Kernel (`spark_ergo/csrc/decode_moe_sm121.cu`):** Fused CUDAGraph-safe EXL3 MoE decode for `T=1..64` with bank-conflict-free SMEM staging and CUDAGraph-safe decode `ReduceScatter + LocalNorm + Sparknet One-Shot AllGather`.
-- **Decode-Ahead SM121 FP8-MMA Grouped Prefill (`spark_ergo/csrc/grouped_prefill_fp8.cu`):** 5-stage decode-ahead pipeline with 0 register spills feeding Blackwell FP8 tensor cores directly from EXL3 trellis weights.
-- **Bidirectional 3-Hop Ring-FP8-RS (`spark_ergo/vllm_plugin/grouped_prefill.py`):** Block-128 FP8 ring reduce-scatter on a high-priority NCCL stream, cutting inter-node prefill traffic by ~2×.
-- **Stage C Cross-Layer Two-Micro-Batch Overlap (`spark_ergo/vllm_plugin/ergo_exl3_model.py`):** Overlaps Layer `L` half-0 attention + zero-copy `wo_0` GEMM/AllReduce inside Layer `L-1`'s MoE ring tail (`70.9%` comm overlap, `-97.6%` exposed `wo` AllReduce).
-- **Per-Token FP8 Dense GEMMs + Zero-Copy `out=` (`spark_ergo/vllm_plugin/ergo_exl3_quant.py`):** Per-channel weight quantization + single-pass dynamic per-token FP8 quantization writing directly into persistent workspaces (`-97.7%` `Memcpy DtoD`).
-- **Fused Prefill Triton Ops (`spark_ergo/vllm_plugin/fused_prefill_ops.py`):** Single-pass shared-expert `ReLU^2` + FP8 quant (`-95%`) and single-launch IEEE `sqrt_rn`/`div_rn` NoPE Q/K RMSNorm (`-90%`), gated to prefill (`T >= 256`).
-- **SM121 Triton Attention Fast Paths (`spark_ergo/vllm_plugin/triton_attn_sm121.py`):** BF16/FP16-KV DSpark attention and short sliding-window (`SW <= 1024`) 2D mode avoiding split-K reduction launches.
+- **SM121 EXL3 Decode v4 + Small-M FP8 GEMV (`spark_ergo/csrc/decode_moe_sm121.cu`, `fp8_gemv_sm121.cu`):** Specialized 2-bit-up / 3-bit-down MCG decode (`230 GB/s` sustained LPDDR5X), zero-spill `fp8_gemv_sm121` (`M=1..8`), CUDAGraph-safe Sparknet one-shot `ReduceScatter` at `T >= 8`, fused shared+routed Triton combine, decode router∥shared overlap, and lossless `dspark_draft_topk=4096` + draft-only FP8 LM head (`133 → 112–113 ms/step`).
+- **Zero-SM Pinned-UMA Dual-Rail RDMA Prefill Ring (`spark_ergo/csrc/prefill_rdma_ring.cu`, `prefill_rdma_ring.py`):** Moves prefill MoE RS/AG and `wo` AllReduce off NCCL onto a pinned-UMA dual-rail `libibverbs` RoCE ring (`cuStreamWaitValue32`/`cuStreamWriteValue32`, `0` GPU SMs, `24.57 GB/s` send = `98.3%` of 200GbE line rate, `1.7–3.35×` NCCL P2P), freeing GPU SMs for concurrent MoE/CUTLASS compute and unlocking `N=2` Stage C (`mc=4096`, `nsub=8`).
+- **SM121 FP8-MMA Grouped Prefill v4 (`spark_ergo/csrc/grouped_prefill_fp8_v4.cu`):** Shared `up_suh` rotation across all 256 experts (8× smaller rotation buffer), `FLAG_DOWN_N512` (`1.15×` faster `moe.down`, `88 TF` total MoE at `M=4096`, `0` spills), and `NVFP4-b16` RS + zero-unpack `FP8-b128h` AG (`prefill_comm_kernels_v3.cu`, outlier ch `2094`).
+- **Custom `sm_121a` CUDA FP8 Flash Prefill Attention (`spark_ergo/csrc/flash_prefill_fp8_sm121.cu`, `flash_prefill_fp8_sm121.py`):** Runs both `Q K^T` and `P V` on Blackwell FP8 E4M3 tensor cores (`140–145 TFLOP/s` = `82%` of GB10 peak, `1.65–1.79×` faster than Triton across `ctx=0..100K`, `0` spills) with persistent grow-only split-KV scratch and `max_splits=2`.
+- **Fused Norm+Quant+WHT v2 (`spark_ergo/csrc/fused_norm_quant_v2.cu`, `prefill_fast_ops_v2.py`):** Single-pass `FP8-b128h` residual norm + per-token FP8 quantization + shared-`up_suh` Walsh-Hadamard rotation (`0` spills), eliminating all 378 AllGather unpack launches per prefill step.
+- **Stage C N-Chunk Cross-Layer Overlap (`spark_ergo/vllm_plugin/stage_c_nchunk.py`, `ergo_exl3_model.py`):** Generalized balanced `N`-chunk cross-layer overlap hiding `wo` AllReduce and MoE ring tails behind attention compute.
 
 See [docs/architecture.md](docs/architecture.md) for full technical details.
 

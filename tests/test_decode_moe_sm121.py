@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import unittest
+from unittest.mock import patch
 
 from spark_ergo.vllm_plugin import decode_moe_sm121 as decode
 from spark_ergo.vllm_plugin.kernels import get_exl3_ext, prepare_safe_moe_up_svh
@@ -78,8 +80,38 @@ class TestDecodeMoeSm121(unittest.TestCase):
         if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 1):
             self.skipTest("SM121 CUDA is required")
         # Fail on a broken or missing library when running on the target GPU.
-        decode._load_decode_moe_sm121()
+        decode._load_decode_moe_sm121(False)
+        decode._load_decode_moe_sm121(True)
         torch.manual_seed(427)
+
+    def test_v4_matches_v3(self):
+        for rows, hidden, inter, up_widths, down_widths, mul1 in (
+            (1, 384, 128, (2, 2, 2), (3, 3, 3), False),
+            (6, 512, 256, (2, 3, 4), (4, 3, 2), False),
+            (8, 8192, 1024, (2, 2, 2), (3, 3, 3), False),
+            (8, 512, 256, (2, 2, 2), (3, 3, 3), True),
+            (12, 512, 128, (2, 2, 2), (3, 3, 3), False),
+            (16, 512, 256, (2, 2, 2), (3, 3, 3), False),
+            (32, 512, 256, (2, 2, 2), (3, 3, 3), False),
+            (64, 512, 256, (2, 2, 2), (3, 3, 3), False),
+        ):
+            with self.subTest(rows=rows, hidden=hidden, up_widths=up_widths, mul1=mul1):
+                up = _projection(hidden, inter, up_widths)
+                down = _projection(inter, hidden, down_widths)
+                x = torch.randn((rows, hidden), device="cuda", dtype=torch.bfloat16) * 0.05
+                ids = _routes(rows, len(up_widths), torch.int32)
+                bits = tuple(torch.tensor([2 * b for b in widths], dtype=torch.int32, device=x.device)
+                             for widths in (up_widths, down_widths))
+                args = x, ids, _ptrs(up), _ptrs(down), bits, inter, mul1, None
+                with patch.dict(os.environ, SPARK_ERGO_DECODE_MOE_V4="0"):
+                    v3 = decode.decode_moe_sm121(*args)
+                with patch.dict(os.environ, SPARK_ERGO_DECODE_MOE_V4="1"):
+                    v4 = decode.decode_moe_sm121(*args)
+                valid = (ids >= 0) & (ids < len(up_widths))
+                cosine = torch.nn.functional.cosine_similarity(v3[valid].float(), v4[valid].float(), dim=-1)
+                self.assertGreater(float(cosine.min()), 0.99999)
+                # Both pipelines run the same MMA sequence and FP32 epilogue.
+                torch.testing.assert_close(v4.view(torch.uint8), v3.view(torch.uint8), rtol=0, atol=0)
 
     def test_scatter_and_rescaling_match_exl3_reconstruct(self):
         hidden, inter = 512, 256
@@ -174,7 +206,10 @@ class TestDecodeMoeSm121(unittest.TestCase):
                 torch.testing.assert_close(actual.view(torch.uint8), expected.view(torch.uint8), rtol=0, atol=0)
 
     def test_graph_replay_rebuilds_worklist_and_clears_stale_routes(self):
-        for rows, hidden, inter in ((32, 384, 128), (48, 512, 512), (64, 512, 512)):
+        for rows, hidden, inter in (
+            (1, 384, 128), (6, 256, 128), (8, 256, 128), (12, 256, 128), (16, 256, 128),
+            (32, 384, 128), (48, 512, 512), (64, 512, 512),
+        ):
             with self.subTest(rows=rows):
                 self._check_graph_replay(rows, hidden, inter)
 
@@ -183,7 +218,7 @@ class TestDecodeMoeSm121(unittest.TestCase):
         x = torch.randn((rows, hidden), device="cuda", dtype=torch.bfloat16) * 0.5
         ids = torch.arange(rows * top_k, device="cuda", dtype=torch.int32).reshape(rows, top_k) % experts
         split_experts = (ids.numel() - experts) // 16
-        if split_experts:
+        if split_experts > 0:
             # Use every expert and spend the remaining routes on exactly one
             # extra MMA item per split expert, attaining the launch bound.
             split = ids.flatten()[:17 * split_experts]
@@ -198,20 +233,22 @@ class TestDecodeMoeSm121(unittest.TestCase):
         eager = torch.full_like(out, float("nan"))
         warmup = torch.cuda.Stream()
         warmup.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(warmup):
+        with torch.cuda.stream(warmup), patch.dict(os.environ, SPARK_ERGO_DECODE_MOE_V4="1"):
             decode.decode_moe_sm121_into(*args, out, slot_offset=1, shared_partial=shared)
         torch.cuda.current_stream().wait_stream(warmup)
 
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        with patch.dict(os.environ, SPARK_ERGO_DECODE_MOE_V4="1"), torch.cuda.graph(graph):
             decode.decode_moe_sm121_into(*args, out, slot_offset=1, shared_partial=shared)
 
         for routes in (ids.clone(), torch.full_like(ids, -1), _routes(rows, experts, ids.dtype)):
             ids.copy_(routes)
             x.neg_()
             shared.neg_()
-            decode.decode_moe_sm121_into(*args, eager, slot_offset=1, shared_partial=shared)
-            graph.replay()
+            with patch.dict(os.environ, SPARK_ERGO_DECODE_MOE_V4="0"):
+                decode.decode_moe_sm121_into(*args, eager, slot_offset=1, shared_partial=shared)
+                # Replay keeps the v4 launch captured above.
+                graph.replay()
             torch.testing.assert_close(out, eager, rtol=0, atol=0)
             torch.testing.assert_close(out[:, 0], shared.to(out.dtype), rtol=0, atol=0)
             valid = (ids >= 0) & (ids < experts)

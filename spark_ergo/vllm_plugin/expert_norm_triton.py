@@ -140,3 +140,83 @@ def expert_rmsnorm_combine_compact(compact_routes, scale, slot_pos, ids, weights
         *ids.stride(), *weights.stride(), block_h, triton.next_power_of_2(top_k),
     )
     return out
+
+
+@triton.jit
+def _combine_shared_and_routed_kernel(
+    Routes, ExpertScale, SharedScale, Ids, Weights, InvRms, Output,
+    H: tl.constexpr, K: tl.constexpr, E: tl.constexpr,
+    STRIDE_T: tl.constexpr, STRIDE_K: tl.constexpr, STRIDE_SCALE: tl.constexpr,
+    STRIDE_ID_T: tl.constexpr, STRIDE_ID_K: tl.constexpr,
+    STRIDE_W_T: tl.constexpr, STRIDE_W_K: tl.constexpr, STRIDE_O_T: tl.constexpr,
+    BLOCK_H: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    """Routed half mirrors `_combine_experts` (mask_negative=False) on slots 1..K; slot 0 is shared."""
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    route = tl.arange(0, BLOCK_K)
+    is_valid_route = route < K
+    raw_expert = tl.load(Ids + row * STRIDE_ID_T + route * STRIDE_ID_K, is_valid_route, 0)
+    expert = tl.where(raw_expert < 0, raw_expert + E, raw_expert)
+    inv = tl.load(InvRms + row * (K + 1) + 1 + route, is_valid_route, 0.0)
+    weight = tl.load(
+        Weights + row * STRIDE_W_T + route * STRIDE_W_K, is_valid_route, 0.0,
+    ).to(tl.float32)
+    valid = is_valid_route[:, None] & (col[None, :] < H)
+    values = tl.load(
+        Routes + row * STRIDE_T + (route[:, None] + 1) * STRIDE_K + col[None, :], valid, 0.0,
+    ).to(tl.float32)
+    scale = tl.load(
+        ExpertScale + expert[:, None] * STRIDE_SCALE + col[None, :], valid, 0.0,
+    ).to(tl.float32)
+    normed = (values * inv[:, None] * scale).to(tl.bfloat16).to(tl.float32)
+    # `routed` leaves `expert_rmsnorm_combine` as BF16, then `_combine_shared_and_routed` upcasts it.
+    mixed = tl.sum(normed * weight[:, None], 0).to(tl.bfloat16).to(tl.float32)
+    in_h = col < H
+    shared = tl.load(Routes + row * STRIDE_T + col, in_h, 0.0).to(tl.float32)
+    inv0 = tl.load(InvRms + row * (K + 1))
+    shared_scale = tl.load(SharedScale + col, in_h, 0.0).to(tl.float32)
+    shared_normed = (shared * inv0 * shared_scale).to(tl.bfloat16).to(tl.float32)
+    tl.store(Output + row * STRIDE_O_T + col, (mixed + shared_normed).to(tl.bfloat16), in_h)
+
+
+def fused_shared_and_routed_rmsnorm_combine(
+    routes, topk_ids, topk_weights, expert_norm_weight, shared_norm_weight, eps, *, out=None,
+):
+    """Fused shared + routed RMSNorm and weighted combine in 2 Triton launches.
+
+    `routes`: `[T, 1 + top_k, H]` BF16, slot 0 = shared partial, slots 1..top_k = routed partials.
+    Matches the routed half bit-exactly and the shared output RMSNorm within 1 BF16 ULP of
+    `_combine_shared_and_routed`. Host-side shape checks only, no sync: CUDA-graph safe.
+    """
+    rows, slots, hidden = routes.shape
+    top_k = slots - 1
+    if routes.dtype != torch.bfloat16 or top_k < 1 or routes.stride(-1) != 1:
+        raise ValueError("routes must be [T, 1 + top_k, H] bf16 with a contiguous last dim")
+    if tuple(topk_ids.shape) != (rows, top_k) or tuple(topk_weights.shape) != (rows, top_k):
+        raise ValueError("topk_ids/topk_weights must be [T, top_k]")
+    if (
+        expert_norm_weight.shape[-1] != hidden or shared_norm_weight.shape != (hidden,)
+        or expert_norm_weight.stride(-1) != 1 or shared_norm_weight.stride(-1) != 1
+    ):
+        raise ValueError("norm weights must be [E, H] and [H] with a contiguous last dim")
+    if out is None:
+        out = torch.empty((rows, hidden), device=routes.device, dtype=torch.bfloat16)
+    elif tuple(out.shape) != (rows, hidden) or out.dtype != torch.bfloat16 or out.stride(-1) != 1:
+        raise ValueError("out must be [T, H] bf16 with a contiguous last dim")
+    if rows == 0:
+        return out
+    inv_rms = torch.empty((rows, slots), device=routes.device, dtype=torch.float32)
+    _expert_inv_rms[(rows * slots,)](
+        routes, inv_rms, hidden, slots, routes.stride(0), routes.stride(1),
+        eps, triton.next_power_of_2(hidden), num_warps=8,
+    )
+    block_h = 128
+    _combine_shared_and_routed_kernel[(rows, triton.cdiv(hidden, block_h))](
+        routes, expert_norm_weight, shared_norm_weight, topk_ids, topk_weights, inv_rms, out,
+        hidden, top_k, expert_norm_weight.size(0),
+        routes.stride(0), routes.stride(1), expert_norm_weight.stride(0),
+        *topk_ids.stride(), *topk_weights.stride(), out.stride(0),
+        block_h, triton.next_power_of_2(top_k),
+    )
+    return out

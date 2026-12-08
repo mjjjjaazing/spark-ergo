@@ -177,7 +177,7 @@ class AdaptiveKController:
     captured k with `predict_tok_s`, and moves only when the best k beats the current one
     by more than `min_gain` (hysteresis). On a move the EMA is re-expressed at the new depth.
     No decision before 1/ema_beta samples. At B=1 per-step accepted counts are very noisy:
-    beta=0.05 flapped 13-26 times per 5000 simulated steps on the 70K chat curves, beta=0.01
+    beta=0.05 flapped 13-26 times per 5000 simulated steps on the Aside curves, beta=0.01
     switches at most 3 times while reacting within ~110 steps.
     """
 
@@ -314,9 +314,9 @@ def num_speculative_tokens_per_batch_size(
     return validate_dynamic_sd_schedule(schedule)
 
 
-# Measured acceptance curves on 4x DGX Spark (tp4-ring-exl3-250, K=7).
+# Measured acceptance curves, tp4-ring-exl3-250, K=7 (coordinator live data, 2026-12).
 CODE_CURVE = (0.92, 0.80, 0.76, 0.74, 0.66, 0.55, 0.50)  # 42.8-45.1 tok/s, short ctx
-LONG_CHAT_CURVES = (  # (curve, measured tok/s), temp 0.7, ~70K ctx
+ASIDE_CHAT = (  # (curve, measured tok/s), temp 0.7, ~70K ctx
     ((0.741, 0.466, 0.345, 0.293, 0.190, 0.103, 0.052), 18.5),
     ((0.887, 0.661, 0.371, 0.258, 0.161, 0.113, 0.113), 22.2),
     ((0.684, 0.404, 0.281, 0.193, 0.123, 0.070, 0.035), 15.9),
@@ -325,7 +325,7 @@ LONG_CHAT_CURVES = (  # (curve, measured tok/s), temp 0.7, ~70K ctx
 
 
 def report(ks: Sequence[int] = (2, 3, 4, 5, 6, 7)) -> str:
-    """K-sweep table: code curve at short ctx, long-context chat windows at 70K (spec and live-calibrated)."""
+    """K-sweep table: code curve at short ctx, Aside windows at 70K (spec and live-calibrated)."""
     t = GB10_TIMING
     lines = [
         f"routed GiB/rank/step: " + "  ".join(f"K{k}={routed_gib(k):.2f}" for k in ks),
@@ -336,7 +336,7 @@ def report(ks: Sequence[int] = (2, 3, 4, 5, 6, 7)) -> str:
         "curve                     " + "".join(f"{'K' + str(k):>7}" for k in ks) + "   best",
     ]
     rows: list[tuple[str, list[float]]] = [("code (short ctx)", [predict_tok_s(CODE_CURVE, k) for k in ks])]
-    for i, (curve, meas) in enumerate(LONG_CHAT_CURVES, 1):
+    for i, (curve, meas) in enumerate(ASIDE_CHAT, 1):
         rows.append((f"chat w{i} 70K spec", [predict_tok_s(curve, k, t.long_ctx) for k in ks]))
         live = GB10Timing(fixed_ms_long=implied_step_ms(curve, meas) - t.routed_ms_k7)
         rows.append((f"chat w{i} 70K live", [predict_tok_s(curve, k, t.long_ctx, timing=live) for k in ks]))

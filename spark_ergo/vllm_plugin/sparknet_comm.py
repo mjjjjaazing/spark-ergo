@@ -7,7 +7,9 @@ from the `spark-ergo` vLLM plugin so the TP group routes eligible decode/verify
 graph capture support and explicit PyNCCL handling for larger prefill collectives.
 
 Activated when `SPARK_ERGO_SPARKNET=1` (or when `SPARKNET_ROCE_TOPOLOGY` is set
-and `SPARK_ERGO_SPARKNET` is not `"0"`).
+and `SPARK_ERGO_SPARKNET` is not `"0"`). `reduce_scatter(dim=0)` additionally routes
+through sparknet only with `SPARK_ERGO_SPARKNET_REDUCE_SCATTER=1` (default off: its
+fixed rank-order FP32 accumulation is not bit-identical to PyNCCL).
 """
 
 from __future__ import annotations
@@ -31,6 +33,31 @@ def sparknet_enabled_from_env(env: dict[str, str] | None = None) -> bool:
     if explicit is not None:
         return explicit.strip().lower() not in ("", "0", "false", "no", "off")
     return bool(source.get("SPARKNET_ROCE_TOPOLOGY", "").strip())
+
+
+def sparknet_reduce_scatter_enabled_from_env(env: dict[str, str] | None = None) -> bool:
+    """Return True when the opt-in sparknet one-shot `reduce_scatter(dim=0)` is requested."""
+    source = os.environ if env is None else env
+    value = source.get("SPARK_ERGO_SPARKNET_REDUCE_SCATTER", "0").strip().lower()
+    return value in ("1", "true", "yes", "on")
+
+
+def sparknet_reduce_scatter(
+    communicator: Any, input_: torch.Tensor, dim: int, fallback: Any
+) -> torch.Tensor:
+    """Dispatch an eligible contiguous dim-0 reduce-scatter to sparknet, else `fallback`."""
+    comm = getattr(communicator, "_sparknet_roce_comm", None)
+    if (
+        comm is not None
+        and not comm.disabled
+        and input_.dim() > 0
+        and dim % input_.dim() == 0
+        and input_.is_contiguous()
+        and sparknet_reduce_scatter_enabled_from_env()
+        and comm.should_reduce_scatter(input_, 0)
+    ):
+        return comm.reduce_scatter(input_, 0)
+    return fallback(communicator, input_, dim)
 
 
 def install_sparknet_communicator_patch() -> bool:
@@ -64,6 +91,7 @@ def install_sparknet_communicator_patch() -> bool:
     orig_init = CudaCommunicator.__init__
     orig_all_reduce = CudaCommunicator.all_reduce
     orig_all_gather = CudaCommunicator.all_gather
+    orig_reduce_scatter = CudaCommunicator.reduce_scatter
     orig_destroy = CudaCommunicator.destroy
     orig_init_group = parallel_state.init_model_parallel_group
 
@@ -201,6 +229,11 @@ def install_sparknet_communicator_patch() -> bool:
                 return comm.all_gather(input_, norm_dim)
         return orig_all_gather(self, input_, dim)
 
+    def _patched_reduce_scatter(
+        self: Any, input_: torch.Tensor, dim: int = -1
+    ) -> torch.Tensor:
+        return sparknet_reduce_scatter(self, input_, dim, orig_reduce_scatter)
+
     def _patched_destroy(self: Any) -> None:
         comm = getattr(self, "_sparknet_roce_comm", None)
         if comm is not None:
@@ -216,6 +249,7 @@ def install_sparknet_communicator_patch() -> bool:
     CudaCommunicator.__init__ = _patched_init  # type: ignore[method-assign]
     CudaCommunicator.all_reduce = _patched_all_reduce  # type: ignore[method-assign]
     CudaCommunicator.all_gather = _patched_all_gather  # type: ignore[method-assign]
+    CudaCommunicator.reduce_scatter = _patched_reduce_scatter  # type: ignore[method-assign]
     CudaCommunicator.destroy = _patched_destroy  # type: ignore[method-assign]
     _PATCHED = True
     return True

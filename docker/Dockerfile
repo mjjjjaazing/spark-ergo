@@ -4,7 +4,9 @@
 # - Official arm64 vLLM base with native ErgoForCausalLM, DSparkDraftModel, and ergo tool/reasoning parsers
 # - vcruz305/exllamav3 SM121 CUDA extension (exl3_moe_mixedk, K=2..6 mul1 codebook)
 # - sparknet v0.6.0 switchless oneshot-ring4 RoCE collectives
-# - Custom SM121 CUDA libraries: grouped_prefill, grouped_prefill_fp8 (FP8-MMA), and decode_moe_sm121
+# - Custom SM121 CUDA libraries: grouped_prefill (v1-v4 FP8-MMA), decode_moe_sm121 (v4), fp8_gemv_sm121,
+#   prefill_comm_v2/v3, prefill_rdma_ring (zero-SM dual-rail libibverbs), fused_norm_quant (v1/v2),
+#   and flash_prefill_fp8_sm121 (custom SM121 FP8-Q x FP8-KV prefill attention)
 ARG BASE_IMAGE=docker.io/vllm/vllm-openai@sha256:76fa1e0c83d260a2c2590af53b7a699037bc1f7c2bbcc34f12a6707aabad16bc
 ARG EXLLAMAV3_REPO=https://github.com/vcruz305/exllamav3.git
 ARG EXLLAMAV3_REV=105936553aaa3d108fe144a3d4eea1e3286bb775
@@ -61,7 +63,8 @@ RUN git clone --depth 1 --branch "${SPARKNET_REF}" \
     && pip install --no-cache-dir --no-deps -e /opt/sparknet \
     && python3 -c 'from sparknet.oneshot._proxy import load; print("sparknet proxy ABI:", load().roce_abi_version())'
 
-# 3. Compile custom SM121 EXL3 prefill (FP8-MMA + BF16) and decode CUDA libraries against EXL3 headers.
+# 3. Compile custom SM121 EXL3 prefill (FP8-MMA v1-v4 + BF16), decode (v4 + FP8 GEMV), zero-SM RDMA ring,
+#    fused norm/quant (v1/v2), and SM121 FP8 flash prefill attention CUDA libraries.
 COPY spark_ergo/csrc/ /opt/spark-ergo/spark_ergo/csrc/
 RUN set -eu; \
     src=/opt/spark-ergo/spark_ergo/csrc; \
@@ -74,7 +77,27 @@ RUN set -eu; \
     nvcc -O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr -Xcompiler=-fPIC -shared \
         -I"$headers" -I"$torch_include" "$src/grouped_prefill_fp8.cu" -o "$src/libgrouped_prefill_fp8.so"; \
     nvcc -O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr -Xcompiler=-fPIC -shared \
+        -I"$headers" -I"$torch_include" "$src/grouped_prefill_fp8_v2.cu" -o "$src/libgrouped_prefill_fp8_v2.so"; \
+    nvcc -O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr -Xcompiler=-fPIC -shared \
+        -I"$headers" -I"$torch_include" "$src/grouped_prefill_fp8_v3.cu" -o "$src/libgrouped_prefill_fp8_v3.so"; \
+    nvcc -O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr -Xcompiler=-fPIC -shared \
+        -I"$headers" -I"$torch_include" "$src/grouped_prefill_fp8_v4.cu" -o "$src/libgrouped_prefill_fp8_v4.so"; \
+    nvcc -O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr -Xcompiler=-fPIC -shared \
         -I"$headers" -I"$torch_include" "$src/decode_moe_sm121.cu" -o "$src/libdecode_moe_sm121.so"; \
+    nvcc -O3 -std=c++17 -arch=sm_121a -Xcompiler=-fPIC -shared \
+        "$src/fp8_gemv_sm121.cu" -o "$src/libfp8_gemv_sm121.so"; \
+    nvcc -O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr -Xcompiler=-fPIC -shared \
+        "$src/prefill_comm_kernels.cu" -o "$src/libprefill_comm_v2.so"; \
+    nvcc -O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr -Xcompiler=-fPIC -shared \
+        "$src/prefill_comm_kernels_v3.cu" -o "$src/libprefill_comm_v3.so"; \
+    nvcc -O3 -std=c++17 -arch=sm_121a -Xcompiler=-fPIC -shared \
+        "$src/prefill_rdma_ring.cu" -libverbs -lpthread -lcuda -o "$src/libprefill_rdma_ring.so"; \
+    nvcc -O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr -Xcompiler=-fPIC -shared \
+        "$src/fused_norm_quant_sm121.cu" -o "$src/libfused_norm_quant_sm121.so"; \
+    nvcc -O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr -Xcompiler=-fPIC -shared \
+        "$src/fused_norm_quant_v2.cu" -o "$src/libfused_norm_quant_v2.so"; \
+    nvcc -O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr -Xcompiler=-fPIC -shared \
+        "$src/flash_prefill_fp8_sm121.cu" -o "$src/libflash_prefill_fp8_sm121.so"; \
     rm -rf "$headers"
 
 # 4. Install spark-ergo and register its vLLM plugin entry point.

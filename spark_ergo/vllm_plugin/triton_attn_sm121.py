@@ -39,6 +39,22 @@ def sm121_triton_attn_enabled() -> bool:
     return os.environ.get("SPARK_ERGO_SM121_TRITON_ATTN", "0") == "1"
 
 
+def sm121_attn_segments() -> int:
+    """Split-K segments for single/dual-sequence decode (`SPARK_ERGO_SM121_ATTN_SEGMENTS`, default 32).
+
+    Must be a power of two: vLLM's `reduce_segments` walks segments with
+    `tl.arange(0, NUM_SEGMENTS_PER_SEQ)` and both kernels stride the scratch by it, so 24
+    (2 KV heads x 24 = 48 CTAs, one wave on GB10's 48 SMs) needs a vLLM kernel change
+    (pad the arange to 32 with a `seg < num_segments` mask). Values at or below vLLM's own
+    SM121 default (16) leave vLLM's choice untouched.
+    """
+    raw = os.environ.get("SPARK_ERGO_SM121_ATTN_SEGMENTS", "32")
+    segs = int(raw)
+    if segs < 1 or segs & (segs - 1):
+        raise ValueError(f"SPARK_ERGO_SM121_ATTN_SEGMENTS={raw!r} must be a power of two")
+    return segs
+
+
 def _sm121_fast_unified_attention(orig_fn: Any, *args: Any, **kwargs: Any) -> Any:
     """Wrapper around `vllm.v1.attention.ops.triton_unified_attention.unified_attention`."""
     if not sm121_triton_attn_enabled():
@@ -152,7 +168,13 @@ def _sm121_fast_unified_attention(orig_fn: Any, *args: Any, **kwargs: Any) -> An
 
     # Use BLOCK_M=64 (BLOCK_Q=8) for both prefill and multi-query spec-verify
     # (T=2..8 fits in 1 single KV pass instead of 3), and BLOCK_M=16 for T=1.
+    # Optional M19 prefill tuning: BLOCK_M=128 on local SW<=1024 layers (1.05-1.16x on GB10)
+    # and TILE_SIZE=128 on global layers (1.03-1.09x on 16K-38K context).
     block_m = 64 if max_seqlen_q > 1 else 16
+    if max_seqlen_q >= 256 and 0 < sliding_window_val <= 1024:
+        local_bm = int(os.environ.get("SPARK_ERGO_SM121_TRITON_LOCAL_BM", "64") or 64)
+        if local_bm in (64, 128):
+            block_m = local_bm
     block_q = block_m // num_queries_per_kv
     total_num_q_blocks = int(q_in.shape[0]) // block_q + num_seqs
 
@@ -181,6 +203,10 @@ def _sm121_fast_unified_attention(orig_fn: Any, *args: Any, **kwargs: Any) -> An
         use_3d = False
 
     tile_size = 64
+    if not use_3d and max_seqlen_q >= 256 and sliding_window_val == 0:
+        global_tile = int(os.environ.get("SPARK_ERGO_SM121_TRITON_GLOBAL_TILE", "64") or 64)
+        if global_tile in (64, 128):
+            tile_size = global_tile
     num_segments = int(num_par_softmax_segments) if use_3d else 1
     # WINDOW_SEGMENTS stays decode-only (T=1), same as upstream. With it,
     # `split_k_segment_layout` lays the segments over tiles from
@@ -341,7 +367,7 @@ def install_sm121_triton_attn_patch() -> None:
     if hasattr(ta, "unified_attention"):
         ta.unified_attention = wrapped_ua
 
-    # Enable 32-segment Split-K scratch on SM121 (upstream only enabled >16 on SM120).
+    # Enable 32-segment (SPARK_ERGO_SM121_ATTN_SEGMENTS) Split-K scratch on SM121 (upstream only enabled >16 on SM120).
     builder_cls = getattr(ta, "TritonAttentionMetadataBuilder", None)
     if builder_cls is not None and not getattr(builder_cls, "_spark_ergo_sm121_patched", False):
         orig_init = builder_cls.__init__
@@ -350,7 +376,7 @@ def install_sm121_triton_attn_patch() -> None:
         def patched_init(self: Any, *args: Any, **kwargs: Any) -> None:
             orig_init(self, *args, **kwargs)
             if self.headdim == 128 and self.num_heads_q // max(1, self.num_heads_kv) == 8:
-                target_segs = 32
+                target_segs = sm121_attn_segments()
                 if self.num_par_softmax_segments < target_segs:
                     max_toks = int(self.softmax_segm_max.shape[0])
                     dev = self.softmax_segm_max.device
@@ -376,7 +402,8 @@ def install_sm121_triton_attn_patch() -> None:
             meta = orig_build(self, *args, **kwargs)
             if getattr(self, "_spark_ergo_sm121_32seg", False):
                 n_seqs = int(meta.seq_lens.shape[0])
-                meta.num_par_softmax_segments = 32 if n_seqs <= 2 else 16
+                segs = self.num_par_softmax_segments
+                meta.num_par_softmax_segments = segs if n_seqs <= 2 else min(segs, 16)
             return meta
 
         builder_cls.__init__ = patched_init
