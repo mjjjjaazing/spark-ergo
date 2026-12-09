@@ -2442,9 +2442,94 @@ class ErgoExl3ForCausalLM(ErgoForCausalLM):
         )
 
         install_flash_prefill_from_env()
+        self._maybe_install_target_fp8_lm_head()
 
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
         return loaded
+
+    @torch.inference_mode()
+    def _maybe_install_target_fp8_lm_head(self) -> None:
+        """Install per-channel FP8 target LM head (shared with DSpark -> 0 extra VRAM) when enabled."""
+        if os.environ.get("SPARK_ERGO_TARGET_FP8_LM_HEAD", "0") != "1":
+            return
+        head = getattr(self, "lm_head", None)
+        weight = getattr(head, "weight", None)
+        if (
+            head is None
+            or not isinstance(head, ParallelLMHead)
+            or getattr(weight, "dtype", None) != torch.bfloat16
+            or not weight.is_cuda
+        ):
+            return
+        from vllm import _custom_ops as ops
+        from spark_ergo.vllm_plugin.dspark_exl3_model import _DSparkFP8LinearMethod
+
+        dtype_name = os.environ.get("SPARK_ERGO_TARGET_FP8_LM_HEAD_DTYPE", "fp16").strip().lower()
+        dtype_map = {
+            "fp16": torch.float16,
+            "float16": torch.float16,
+            "fp32": torch.float32,
+            "float32": torch.float32,
+            "bf16": torch.bfloat16,
+            "bfloat16": torch.bfloat16,
+        }
+        out_dtype = dtype_map.get(dtype_name)
+        if out_dtype is None:
+            raise ValueError(f"Unsupported SPARK_ERGO_TARGET_FP8_LM_HEAD_DTYPE={dtype_name!r}")
+
+        quant_mode = os.environ.get("SPARK_ERGO_TARGET_FP8_LM_HEAD_QUANT", "int8").strip().lower()
+        if quant_mode not in ("int8", "fp8"):
+            raise ValueError(f"Unsupported SPARK_ERGO_TARGET_FP8_LM_HEAD_QUANT={quant_mode!r}")
+
+        if quant_mode == "int8":
+            # Symmetric per-channel INT8 (7-bit mantissa vs FP8 E4M3's 3-bit mantissa):
+            # 5.6x lower KL and cos=0.999949 on Ergo's Gaussian output.weight at the exact
+            # same 1 B/weight (512 MiB/rank) footprint. Quantize in row chunks to avoid a
+            # peak 2.1 GiB FP32 temporary on UMA.
+            n_rows, k_cols = weight.shape
+            q_weight = torch.empty((n_rows, k_cols), dtype=torch.int8, device=weight.device)
+            scale = torch.empty((n_rows,), dtype=torch.float32, device=weight.device)
+            chunk_rows = 4096
+            for r0 in range(0, n_rows, chunk_rows):
+                r1 = min(r0 + chunk_rows, n_rows)
+                w_f = weight[r0:r1].float()
+                s = w_f.abs().amax(dim=-1).clamp(min=1e-12) / 127.0
+                scale[r0:r1] = s
+                q_weight[r0:r1] = (w_f / s.unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8)
+            fp8_method = _DSparkFP8LinearMethod(
+                q_weight.t(),
+                scale.reshape(1, -1),
+                out_dtype=out_dtype,
+                w8a16_only=True,
+                is_int8=True,
+            )
+        else:
+            w8a16_only = os.environ.get("SPARK_ERGO_TARGET_FP8_LM_HEAD_W8A16", "1") == "1"
+            q_weight, scale = ops.scaled_fp8_quant(weight.contiguous(), use_per_token_if_dynamic=True)
+            fp8_method = _DSparkFP8LinearMethod(
+                q_weight.t(),
+                scale.reshape(1, -1),
+                out_dtype=out_dtype,
+                w8a16_only=w8a16_only,
+                is_int8=False,
+            )
+        head._spark_ergo_fp8_method = fp8_method
+        head.quant_method = fp8_method
+        if hasattr(self, "logits_processor") and hasattr(self.logits_processor, "head_dtype"):
+            self.logits_processor.head_dtype = None
+        freed_bf16 = False
+        if os.environ.get("SPARK_ERGO_TARGET_FP8_LM_HEAD_FREE_BF16", "0") == "1":
+            head.weight = nn.Parameter(
+                torch.empty(0, dtype=torch.bfloat16, device=weight.device),
+                requires_grad=False,
+            )
+            freed_bf16 = True
+        print(
+            f"[spark-ergo] installed target {quant_mode.upper()} LM head: shape={tuple(q_weight.shape)} "
+            f"({q_weight.numel() / (1024 ** 2):.1f} MiB, out_dtype={out_dtype}, "
+            f"shared with DSpark, freed_bf16={freed_bf16})",
+            flush=True,
+        )

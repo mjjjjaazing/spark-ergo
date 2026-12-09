@@ -46,41 +46,73 @@ __device__ __forceinline__ void fp8x16_to_float(const uint4& v, float* f) {
     }
 }
 
-template <int M>
+__device__ __forceinline__ void int8x16_to_float(const uint4& v, float* f) {
+    const int8_t* p = reinterpret_cast<const int8_t*>(&v);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        f[i] = static_cast<float>(p[i]);
+    }
+}
+
+template <typename OutT>
+__device__ __forceinline__ OutT cvt_out(float y);
+
+template <>
+__device__ __forceinline__ __nv_bfloat16 cvt_out<__nv_bfloat16>(float y) {
+    return __float2bfloat16(y);
+}
+
+template <>
+__device__ __forceinline__ __half cvt_out<__half>(float y) {
+    return __float2half(y);
+}
+
+template <>
+__device__ __forceinline__ float cvt_out<float>(float y) {
+    return y;
+}
+
+template <int M, typename OutT, bool IsInt8 = false, int Rows = rows>
 __global__ void __launch_bounds__(warps * 32)
 fp8_gemv_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w,
                 const float* __restrict__ scale, const __nv_bfloat16* __restrict__ bias,
-                __nv_bfloat16* __restrict__ out, int n_total, int k_total) {
+                OutT* __restrict__ out, int n_total, int k_total) {
     const int lane = threadIdx.x & 31;
-    const int n0 = (blockIdx.x * warps + (threadIdx.x >> 5)) * rows;
+    const int n0 = (blockIdx.x * warps + (threadIdx.x >> 5)) * Rows;
     if (n0 >= n_total) return;  // Warp-uniform.
 
     // A row past N re-reads the last row and is never written.
-    const uint8_t* w_row[rows];
+    const uint8_t* w_row[Rows];
 #pragma unroll
-    for (int r = 0; r < rows; ++r) w_row[r] = w + static_cast<size_t>(min(n0 + r, n_total - 1)) * k_total;
+    for (int r = 0; r < Rows; ++r) w_row[r] = w + static_cast<size_t>(min(n0 + r, n_total - 1)) * k_total;
 
-    float acc[rows][M];
+    float acc[Rows][M];
 #pragma unroll
-    for (int r = 0; r < rows; ++r)
+    for (int r = 0; r < Rows; ++r)
 #pragma unroll
         for (int m = 0; m < M; ++m) acc[r][m] = 0.f;
 
     int k = lane * k_per_lane;
-    uint4 cur[rows];
+    uint4 cur[Rows];
     if (k < k_total) {
 #pragma unroll
-        for (int r = 0; r < rows; ++r) cur[r] = load_stream(w_row[r] + k);
+        for (int r = 0; r < Rows; ++r) cur[r] = load_stream(w_row[r] + k);
     }
     for (; k < k_total; k += k_per_step) {
-        uint4 next[rows];
+        uint4 next[Rows];
         const bool more = k + k_per_step < k_total;
 #pragma unroll
-        for (int r = 0; r < rows; ++r) next[r] = more ? load_stream(w_row[r] + k + k_per_step) : cur[r];
+        for (int r = 0; r < Rows; ++r) next[r] = more ? load_stream(w_row[r] + k + k_per_step) : cur[r];
 
-        float wf[rows][k_per_lane];
+        float wf[Rows][k_per_lane];
 #pragma unroll
-        for (int r = 0; r < rows; ++r) fp8x16_to_float(cur[r], wf[r]);
+        for (int r = 0; r < Rows; ++r) {
+            if constexpr (IsInt8) {
+                int8x16_to_float(cur[r], wf[r]);
+            } else {
+                fp8x16_to_float(cur[r], wf[r]);
+            }
+        }
 
 #pragma unroll
         for (int m = 0; m < M; ++m) {
@@ -94,20 +126,20 @@ fp8_gemv_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__
                 const float lo = __uint_as_float(xs[j] << 16);
                 const float hi = __uint_as_float(xs[j] & 0xffff0000u);
 #pragma unroll
-                for (int r = 0; r < rows; ++r) {
+                for (int r = 0; r < Rows; ++r) {
                     acc[r][m] = fmaf(lo, wf[r][2 * j], acc[r][m]);
                     acc[r][m] = fmaf(hi, wf[r][2 * j + 1], acc[r][m]);
                 }
             }
         }
 #pragma unroll
-        for (int r = 0; r < rows; ++r) cur[r] = next[r];
+        for (int r = 0; r < Rows; ++r) cur[r] = next[r];
     }
 
     // Butterfly reduce; afterwards every lane holds every sum.
     float mine = 0.f;
 #pragma unroll
-    for (int r = 0; r < rows; ++r) {
+    for (int r = 0; r < Rows; ++r) {
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             float v = acc[r][m];
@@ -116,32 +148,57 @@ fp8_gemv_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__
             if (lane == r * M + m) mine = v;
         }
     }
-    // rows * M <= 32: lane r * M + m writes out[m, n0 + r].
-    if (lane < rows * M) {
+    // Rows * M <= 32: lane r * M + m writes out[m, n0 + r].
+    if (lane < Rows * M) {
         const int r = lane / M;
         const int m = lane % M;
         const int n = n0 + r;
         if (n < n_total) {
             float y = mine * scale[n];
             if (bias) y += __bfloat162float(bias[n]);
-            out[static_cast<size_t>(m) * n_total + n] = __float2bfloat16(y);
+            out[static_cast<size_t>(m) * n_total + n] = cvt_out<OutT>(y);
         }
     }
 }
 
-using Launch = void (*)(dim3, cudaStream_t, const __nv_bfloat16*, const uint8_t*, const float*,
-                        const __nv_bfloat16*, __nv_bfloat16*, int, int);
+template <typename OutT>
+using LaunchT = void (*)(dim3, cudaStream_t, const __nv_bfloat16*, const uint8_t*, const float*,
+                         const __nv_bfloat16*, OutT*, int, int);
 
-template <int M>
-void launch(dim3 grid, cudaStream_t stream, const __nv_bfloat16* x, const uint8_t* w, const float* scale,
-            const __nv_bfloat16* bias, __nv_bfloat16* out, int n, int k) {
-    fp8_gemv_kernel<M><<<grid, warps * 32, 0, stream>>>(x, w, scale, bias, out, n, k);
+template <int M, typename OutT, bool IsInt8, int Rows = rows>
+void launch_typed(dim3 grid, cudaStream_t stream, const __nv_bfloat16* x, const uint8_t* w, const float* scale,
+                  const __nv_bfloat16* bias, OutT* out, int n, int k) {
+    fp8_gemv_kernel<M, OutT, IsInt8, Rows><<<grid, warps * 32, 0, stream>>>(x, w, scale, bias, out, n, k);
 }
 
-constexpr Launch launches[max_m] = {
-    launch<1>,  launch<2>,  launch<3>,  launch<4>,  launch<5>,  launch<6>,  launch<7>,  launch<8>,
-    launch<9>,  launch<10>, launch<11>, launch<12>, launch<13>, launch<14>, launch<15>, launch<16>,
+template <typename OutT, bool IsInt8>
+constexpr LaunchT<OutT> launches_typed[max_m] = {
+    launch_typed<1, OutT, IsInt8>,  launch_typed<2, OutT, IsInt8>,  launch_typed<3, OutT, IsInt8>,
+    launch_typed<4, OutT, IsInt8>,  launch_typed<5, OutT, IsInt8>,  launch_typed<6, OutT, IsInt8>,
+    launch_typed<7, OutT, IsInt8>,  launch_typed<8, OutT, IsInt8>,  launch_typed<9, OutT, IsInt8>,
+    launch_typed<10, OutT, IsInt8>, launch_typed<11, OutT, IsInt8>, launch_typed<12, OutT, IsInt8>,
+    launch_typed<13, OutT, IsInt8>, launch_typed<14, OutT, IsInt8>, launch_typed<15, OutT, IsInt8>,
+    launch_typed<16, OutT, IsInt8>,
 };
+
+template <typename OutT, bool IsInt8>
+const char* dispatch_typed(
+    const void* x, const void* w, const float* scale, const void* bias, void* out,
+    int m, int n, int k, cudaStream_t stream) {
+    if (m < 1 || m > max_m || n < 1 || k < k_per_lane || k % k_per_lane) {
+        return "SM121 GEMV needs 1 <= M <= 16, N >= 1 and K a positive multiple of 16";
+    }
+    if ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) & 15) {
+        return "SM121 GEMV needs 16-byte aligned x and w";
+    }
+    const dim3 grid((n + rows_per_cta - 1) / rows_per_cta);
+    launches_typed<OutT, IsInt8>[m - 1](grid, stream, static_cast<const __nv_bfloat16*>(x),
+                                        static_cast<const uint8_t*>(w), scale,
+                                        static_cast<const __nv_bfloat16*>(bias),
+                                        static_cast<OutT*>(out), n, k);
+    const cudaError_t error = cudaGetLastError();
+    return error == cudaSuccess ? nullptr : cudaGetErrorString(error);
+}
 
 static_assert(rows * max_m <= 32, "one output per lane");
 
@@ -153,15 +210,35 @@ extern "C" int spark_ergo_fp8_gemv_sm121_max_m() { return max_m; }
 extern "C" const char* spark_ergo_fp8_gemv_sm121(
     const void* x, const void* w, const float* scale, const void* bias, void* out,
     int m, int n, int k, cudaStream_t stream) {
-    if (m < 1 || m > max_m || n < 1 || k < k_per_lane || k % k_per_lane) {
-        return "SM121 FP8 GEMV needs 1 <= M <= 16, N >= 1 and K a positive multiple of 16";
-    }
-    if ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) & 15) {
-        return "SM121 FP8 GEMV needs 16-byte aligned x and w";
-    }
-    const dim3 grid((n + rows_per_cta - 1) / rows_per_cta);
-    launches[m - 1](grid, stream, static_cast<const __nv_bfloat16*>(x), static_cast<const uint8_t*>(w), scale,
-                    static_cast<const __nv_bfloat16*>(bias), static_cast<__nv_bfloat16*>(out), n, k);
-    const cudaError_t error = cudaGetLastError();
-    return error == cudaSuccess ? nullptr : cudaGetErrorString(error);
+    return dispatch_typed<__nv_bfloat16, false>(x, w, scale, bias, out, m, n, k, stream);
+}
+
+extern "C" const char* spark_ergo_fp8_gemv_sm121_fp16(
+    const void* x, const void* w, const float* scale, const void* bias, void* out,
+    int m, int n, int k, cudaStream_t stream) {
+    return dispatch_typed<__half, false>(x, w, scale, bias, out, m, n, k, stream);
+}
+
+extern "C" const char* spark_ergo_fp8_gemv_sm121_fp32(
+    const void* x, const void* w, const float* scale, const void* bias, void* out,
+    int m, int n, int k, cudaStream_t stream) {
+    return dispatch_typed<float, false>(x, w, scale, bias, out, m, n, k, stream);
+}
+
+extern "C" const char* spark_ergo_int8_gemv_sm121(
+    const void* x, const void* w, const float* scale, const void* bias, void* out,
+    int m, int n, int k, cudaStream_t stream) {
+    return dispatch_typed<__nv_bfloat16, true>(x, w, scale, bias, out, m, n, k, stream);
+}
+
+extern "C" const char* spark_ergo_int8_gemv_sm121_fp16(
+    const void* x, const void* w, const float* scale, const void* bias, void* out,
+    int m, int n, int k, cudaStream_t stream) {
+    return dispatch_typed<__half, true>(x, w, scale, bias, out, m, n, k, stream);
+}
+
+extern "C" const char* spark_ergo_int8_gemv_sm121_fp32(
+    const void* x, const void* w, const float* scale, const void* bias, void* out,
+    int m, int n, int k, cudaStream_t stream) {
+    return dispatch_typed<float, true>(x, w, scale, bias, out, m, n, k, stream);
 }

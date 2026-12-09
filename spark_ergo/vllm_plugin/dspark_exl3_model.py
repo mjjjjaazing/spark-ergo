@@ -144,9 +144,19 @@ class _DSparkExl3QuantConfig(QuantizationConfig):
 class _DSparkFP8LinearMethod(LinearMethodBase):
     """CUTLASS FP8 projection with per-channel weights and per-token activations."""
 
-    def __init__(self, w_fp8_t: torch.Tensor, w_scale_t: torch.Tensor) -> None:
+    def __init__(
+        self,
+        w_fp8_t: torch.Tensor,
+        w_scale_t: torch.Tensor,
+        out_dtype: Any = None,
+        w8a16_only: bool = False,
+        is_int8: bool = False,
+    ) -> None:
         self.w_fp8_t = w_fp8_t
         self.w_scale_t = w_scale_t
+        self.out_dtype = out_dtype
+        self.w8a16_only = w8a16_only
+        self.is_int8 = is_int8
 
     def create_weights(self, *args: Any, **kwargs: Any) -> None:
         return None
@@ -160,28 +170,89 @@ class _DSparkFP8LinearMethod(LinearMethodBase):
         del layer
         orig_shape = x.shape
         x_2d = x.reshape(-1, orig_shape[-1])
+        target_dtype = self.out_dtype if self.out_dtype is not None else x.dtype
+        if self.is_int8:
+            from spark_ergo.vllm_plugin.fp8_gemv_sm121 import (
+                MAX_M as FP8_GEMV_MAX_M,
+                int8_gemv_sm121,
+            )
+
+            m_total = x_2d.shape[0]
+            if m_total <= FP8_GEMV_MAX_M:
+                out = int8_gemv_sm121(
+                    x_2d.contiguous(), self.w_fp8_t, self.w_scale_t, bias=bias, out_dtype=target_dtype
+                )
+                return out.reshape(*orig_shape[:-1], out.shape[-1])
+            n_out = self.w_fp8_t.shape[1]
+            out = x_2d.new_empty((m_total, n_out), dtype=target_dtype)
+            for i in range(0, m_total, FP8_GEMV_MAX_M):
+                j = min(i + FP8_GEMV_MAX_M, m_total)
+                int8_gemv_sm121(
+                    x_2d[i:j].contiguous(),
+                    self.w_fp8_t,
+                    self.w_scale_t,
+                    bias=bias,
+                    out=out[i:j],
+                )
+            return out.reshape(*orig_shape[:-1], out.shape[-1])
         if os.environ.get("SPARK_ERGO_SM121_FP8_GEMV", "0") == "1":
             from spark_ergo.vllm_plugin.fp8_gemv_sm121 import (
+                MAX_M as FP8_GEMV_MAX_M,
                 fp8_gemv_sm121,
                 supports as fp8_gemv_supports,
             )
 
-            max_m = min(int(os.environ.get("SPARK_ERGO_SM121_FP8_GEMV_MAX_M", "16")), 16)
-            if fp8_gemv_supports(x_2d, self.w_fp8_t, self.w_scale_t, bias, max_m):
-                out = fp8_gemv_sm121(x_2d, self.w_fp8_t, self.w_scale_t, bias=bias)
-                return out.reshape(*orig_shape[:-1], out.shape[-1])
+            if self.w8a16_only:
+                m_total = x_2d.shape[0]
+                if m_total <= FP8_GEMV_MAX_M and fp8_gemv_supports(
+                    x_2d, self.w_fp8_t, self.w_scale_t, bias, FP8_GEMV_MAX_M
+                ):
+                    out = fp8_gemv_sm121(
+                        x_2d, self.w_fp8_t, self.w_scale_t, bias=bias, out_dtype=target_dtype
+                    )
+                    return out.reshape(*orig_shape[:-1], out.shape[-1])
+                if m_total > FP8_GEMV_MAX_M and fp8_gemv_supports(
+                    x_2d[:FP8_GEMV_MAX_M], self.w_fp8_t, self.w_scale_t, bias, FP8_GEMV_MAX_M
+                ):
+                    n_out = self.w_fp8_t.shape[1]
+                    out = x_2d.new_empty((m_total, n_out), dtype=target_dtype)
+                    for i in range(0, m_total, FP8_GEMV_MAX_M):
+                        j = min(i + FP8_GEMV_MAX_M, m_total)
+                        fp8_gemv_sm121(
+                            x_2d[i:j].contiguous(),
+                            self.w_fp8_t,
+                            self.w_scale_t,
+                            bias=bias,
+                            out=out[i:j],
+                        )
+                    return out.reshape(*orig_shape[:-1], out.shape[-1])
+            else:
+                max_m = min(int(os.environ.get("SPARK_ERGO_SM121_FP8_GEMV_MAX_M", "16")), 16)
+                if fp8_gemv_supports(x_2d, self.w_fp8_t, self.w_scale_t, bias, max_m):
+                    out = fp8_gemv_sm121(
+                        x_2d, self.w_fp8_t, self.w_scale_t, bias=bias, out_dtype=target_dtype
+                    )
+                    return out.reshape(*orig_shape[:-1], out.shape[-1])
 
         from vllm import _custom_ops as ops
 
         q_x, s_x = ops.scaled_fp8_quant(x_2d, use_per_token_if_dynamic=True)
+        fp32_dtype = getattr(torch, "float32", None)
+        mm_dtype = (
+            torch.float16
+            if fp32_dtype is not None and target_dtype == fp32_dtype
+            else target_dtype
+        )
         out = ops.cutlass_scaled_mm(
             q_x,
             self.w_fp8_t,
             s_x,
             self.w_scale_t,
-            out_dtype=x.dtype,
+            out_dtype=mm_dtype,
             bias=bias,
         )
+        if target_dtype != mm_dtype:
+            out = out.to(target_dtype)
         return out.reshape(*orig_shape[:-1], out.shape[-1])
 
 
@@ -352,8 +423,9 @@ class ErgoDSparkExl3ForCausalLM(Qwen3DSparkForCausalLM):
     def _copy_fp8_lm_head(self, head: ParallelLMHead) -> ParallelLMHead:
         from vllm import _custom_ops as ops
 
+        existing = getattr(head, "_spark_ergo_fp8_method", None)
         weight = getattr(head, "weight", None)
-        if (
+        if existing is None and (
             not isinstance(head, ParallelLMHead)
             or getattr(weight, "dtype", None) != torch.bfloat16
             or not weight.is_cuda
@@ -374,12 +446,33 @@ class ErgoDSparkExl3ForCausalLM(Qwen3DSparkForCausalLM):
             # `DSparkSpeculator.draft_logits.values` (target head stays FP32).
             self._draft_fp8_logits_dtype = head_dtype
             self.logits_processor.head_dtype = None
-        q_weight, scale = ops.scaled_fp8_quant(weight.contiguous(), use_per_token_if_dynamic=True)
         draft_head = copy(head)
+        if existing is not None:
+            # Share the GPU 8-bit weight/scale tensors directly (0 extra MiB) while
+            # keeping draft logits in native BF16 unless the shared method already uses None.
+            draft_head.quant_method = (
+                existing
+                if getattr(existing, "out_dtype", None) is None
+                else _DSparkFP8LinearMethod(
+                    existing.w_fp8_t,
+                    existing.w_scale_t,
+                    out_dtype=None,
+                    w8a16_only=getattr(existing, "w8a16_only", False),
+                    is_int8=getattr(existing, "is_int8", False),
+                )
+            )
+            print(
+                "[spark-ergo] draft FP8 LM head reusing shared target 8-bit LM head (0 extra MiB)",
+                flush=True,
+            )
+            return draft_head
+        q_weight, scale = ops.scaled_fp8_quant(weight.contiguous(), use_per_token_if_dynamic=True)
         # The transpose is a column-major CUTLASS view of the contiguous FP8
         # codes. Keep the shard metadata so LogitsProcessor still performs
         # the configured TP collective, vocabulary slicing, and logit scaling.
-        draft_head.quant_method = _DSparkFP8LinearMethod(q_weight.t(), scale.reshape(1, -1))
+        fp8_method = _DSparkFP8LinearMethod(q_weight.t(), scale.reshape(1, -1))
+        draft_head.quant_method = fp8_method
+        head._spark_ergo_fp8_method = fp8_method
         numel_fn = getattr(q_weight, "numel", None)
         n_elems = numel_fn() if callable(numel_fn) else None
         if isinstance(n_elems, int):
