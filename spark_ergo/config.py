@@ -60,6 +60,13 @@ def validate_cluster_config(cfg: dict[str, Any]) -> list[str]:
             topk = prof["dspark_draft_topk"]
             if type(topk) is not int or topk < 1:
                 errors.append(f"Profile '{name}': dspark_draft_topk must be a positive integer")
+        if "dspark_kv_cache_dtype" in prof:
+            dkv = prof["dspark_kv_cache_dtype"]
+            if dkv not in ("bfloat16", "fp8", "fp8_e4m3", "fp8_per_token_head", "int8_per_token_head", "auto"):
+                errors.append(
+                    f"Profile '{name}': dspark_kv_cache_dtype must be one of "
+                    "('bfloat16', 'fp8', 'fp8_e4m3', 'fp8_per_token_head', 'int8_per_token_head', 'auto')"
+                )
         if "draft_kv_pool" in prof:
             if type(prof["draft_kv_pool"]) is not bool:
                 errors.append(f"Profile '{name}': draft_kv_pool must be a boolean")

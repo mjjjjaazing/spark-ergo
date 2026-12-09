@@ -81,6 +81,44 @@ def _install_nccl_high_priority_patch() -> None:
     dist.new_group = _wrapped_new_group  # type: ignore[assignment]
 
 
+def _install_dspark_cache_backed_blocks_patch() -> None:
+    """Cache all backed DSpark draft blocks in Pool 1 even when retention_interval is set.
+
+    With `--prefix-cache-retention-interval` enabled for Ergo's 48 local SWA layers,
+    vLLM's `DFlashSlidingWindowManager.reachable_block_mask` filters Pool 1 caching to
+    only the trailing 32K tail of each request's prompt length. Once a session exceeds
+    32,768 tokens, leading blocks `[0..L-32768)` computed during earlier prefill chunks
+    are discarded rather than cached, causing 0% prefix-cache hits on subsequent fresh
+    sessions/subagents sharing a 20K-30K system+tools prefix.
+
+    Returning `None` matches vLLM's own `retention_interval is None` dense path for
+    `DFlashSlidingWindowManager`: all already-backed (non-null) draft blocks are cached
+    into Pool 1's isolated LRU, with zero Pool 0 impact, zero extra RAM, and zero compute.
+    """
+    import os
+
+    if os.environ.get("SPARK_ERGO_DSPARK_CACHE_BACKED_BLOCKS", "0") != "1":
+        return
+    try:
+        from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+    except Exception:
+        return
+    orig_fn = getattr(DFlashSlidingWindowManager, "reachable_block_mask", None)
+    if orig_fn is None or getattr(orig_fn, "_spark_ergo_cache_backed_patched", False):
+        return
+
+    def _cache_all_backed(cls, *args, **kwargs):
+        return None
+
+    _cache_all_backed._spark_ergo_cache_backed_patched = True  # type: ignore[attr-defined]
+    DFlashSlidingWindowManager.reachable_block_mask = classmethod(_cache_all_backed)  # type: ignore[method-assign]
+    print(
+        "[spark-ergo] SPARK_ERGO_DSPARK_CACHE_BACKED_BLOCKS=1: "
+        "DFlashSlidingWindowManager.reachable_block_mask -> cache all backed Pool 1 blocks",
+        flush=True,
+    )
+
+
 def register() -> None:
     """Entry point invoked by vLLM via `vllm.general_plugins`."""
     try:
@@ -103,6 +141,7 @@ def register() -> None:
         install_host_qsl_stash()
     _install_nccl_high_priority_patch()
     _install_kv_alloc_cache_flush_patch()
+    _install_dspark_cache_backed_blocks_patch()
     install_prefill_profiler()
     install_decode_profiler()
 
