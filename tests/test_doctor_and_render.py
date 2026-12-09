@@ -119,6 +119,7 @@ class TestDoctorAndRender(unittest.TestCase):
             self.assertEqual(argv[argv.index("--max-num-batched-tokens") + 1], "8192")
             self.assertIn("SPARK_ERGO_EP4_MOE=0", argv)
             self.assertIn("SPARK_ERGO_DECODE_MOE_SM121=1", argv)
+            self.assertIn("SPARK_ERGO_DECODE_SHARED_MOE_OVERLAP=1", argv)
             self.assertIn("SPARK_ERGO_DSPARK_CACHE_BACKED_BLOCKS=1", argv)
             self.assertIn("SPARK_ERGO_FP8_PREFILL=1", argv)
             self.assertIn("SPARK_ERGO_FP8_RING_RS=1", argv)

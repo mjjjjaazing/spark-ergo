@@ -302,7 +302,10 @@ class ErgoExl3TPMoEFeedForward(ErgoMoEFeedForward):
             self.down_trellis, self.down_suh, self.down_svh
         )
         self._exl3_mixedk_bits = build_mixedk_bit_tables(self.up_trellis, self.k_up, self.k_down)
-        if self.up_trellis.is_cuda and os.environ.get("SPARK_ERGO_DECODE_ROUTER_OVERLAP", "0") == "1":
+        if self.up_trellis.is_cuda and (
+            os.environ.get("SPARK_ERGO_DECODE_ROUTER_OVERLAP", "0") == "1"
+            or os.environ.get("SPARK_ERGO_DECODE_SHARED_MOE_OVERLAP", "0") == "1"
+        ):
             from spark_ergo.vllm_plugin.grouped_prefill import _stream
 
             _stream("decode_router", self.up_trellis.device)  # create the side stream before any graph capture
@@ -665,54 +668,6 @@ class ErgoExl3TPMoEFeedForward(ErgoMoEFeedForward):
             and 2 <= self.k_down <= 4
             and self._exl3_mixedk_bits is not None
         )
-        if use_decode_sm121 and os.environ.get("SPARK_ERGO_DECODE_ROUTER_OVERLAP", "0") == "1":
-            shared_partial, (topk_weights, topk_ids) = _overlap_router_with_shared(
-                x, self._shared_expert, self._route
-            )
-        else:
-            shared_partial = self._shared_expert(x)
-            topk_weights, topk_ids = self._route(x)
-        if use_decode_sm121:
-            from spark_ergo.vllm_plugin.decode_moe_sm121 import decode_moe_sm121_into
-
-            routes = torch.empty(
-                (num_tokens, self.top_k + 1, hidden), dtype=x.dtype, device=x.device
-            )
-            decode_moe_sm121_into(
-                x,
-                topk_ids,
-                self._exl3_up_ptrs,
-                self._exl3_down_ptrs,
-                self._exl3_mixedk_bits,
-                self.inter_local,
-                self.mul1,
-                self._exl3_up_inv_scale_sq,
-                routes,
-                slot_offset=1,
-                shared_partial=shared_partial.contiguous(),
-            )
-            del shared_partial
-        else:
-            routed_partial = exl3_ergo_tp_moe_partial_op(
-                x=x,
-                topk_ids=topk_ids,
-                up_trellis=self.up_trellis,
-                up_suh=self.up_suh,
-                up_svh=self.up_svh,
-                down_trellis=self.down_trellis,
-                down_suh=self.down_suh,
-                down_svh=self.down_svh,
-                up_ptrs=self._exl3_up_ptrs,
-                down_ptrs=self._exl3_down_ptrs,
-                mixedk_bits=self._exl3_mixedk_bits,
-                up_inv_scale_sq=self._exl3_up_inv_scale_sq,
-                mul1=self.mul1,
-                mcg=self.mcg,
-            )
-            routes = torch.cat([shared_partial.unsqueeze(1), routed_partial], dim=1)
-            # The collective may allocate an output as large as the packed routes.
-            del shared_partial, routed_partial
-
         decode_rs_min_tokens = int(os.environ.get("SPARK_ERGO_DECODE_RS_MIN_TOKENS", "0"))
         use_rs = (
             os.environ.get("SPARK_ERGO_TP_MOE_PREFILL_RS", "1") == "1"
@@ -726,6 +681,88 @@ class ErgoExl3TPMoEFeedForward(ErgoMoEFeedForward):
                 )
             )
         )
+        if (
+            use_decode_sm121
+            and os.environ.get("SPARK_ERGO_DECODE_SHARED_MOE_OVERLAP", "0") == "1"
+        ):
+            # M24A-2: Run shared_expert on side stream concurrently with router + build_worklist +
+            # decode_moe_sm121_into(slot_offset=1, shared_partial=None), writing slot 0 directly
+            # before the SINGLE ReduceScatter/AllReduce (zero extra RoCE barriers!).
+            from spark_ergo.vllm_plugin.decode_moe_sm121 import decode_moe_sm121_into
+            from spark_ergo.vllm_plugin.grouped_prefill import _stream
+
+            routes = torch.empty(
+                (num_tokens, self.top_k + 1, hidden), dtype=x.dtype, device=x.device
+            )
+            main = torch.cuda.current_stream(x.device)
+            side = _stream("decode_router", x.device)
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                routes[:, 0, :].copy_(self._shared_expert(x))
+            topk_weights, topk_ids = self._route(x)
+            decode_moe_sm121_into(
+                x,
+                topk_ids,
+                self._exl3_up_ptrs,
+                self._exl3_down_ptrs,
+                self._exl3_mixedk_bits,
+                self.inter_local,
+                self.mul1,
+                self._exl3_up_inv_scale_sq,
+                routes,
+                slot_offset=1,
+                shared_partial=None,
+            )
+            main.wait_stream(side)
+        else:
+            if use_decode_sm121 and os.environ.get("SPARK_ERGO_DECODE_ROUTER_OVERLAP", "0") == "1":
+                shared_partial, (topk_weights, topk_ids) = _overlap_router_with_shared(
+                    x, self._shared_expert, self._route
+                )
+            else:
+                shared_partial = self._shared_expert(x)
+                topk_weights, topk_ids = self._route(x)
+            if use_decode_sm121:
+                from spark_ergo.vllm_plugin.decode_moe_sm121 import decode_moe_sm121_into
+
+                routes = torch.empty(
+                    (num_tokens, self.top_k + 1, hidden), dtype=x.dtype, device=x.device
+                )
+                decode_moe_sm121_into(
+                    x,
+                    topk_ids,
+                    self._exl3_up_ptrs,
+                    self._exl3_down_ptrs,
+                    self._exl3_mixedk_bits,
+                    self.inter_local,
+                    self.mul1,
+                    self._exl3_up_inv_scale_sq,
+                    routes,
+                    slot_offset=1,
+                    shared_partial=shared_partial.contiguous(),
+                )
+                del shared_partial
+            else:
+                routed_partial = exl3_ergo_tp_moe_partial_op(
+                    x=x,
+                    topk_ids=topk_ids,
+                    up_trellis=self.up_trellis,
+                    up_suh=self.up_suh,
+                    up_svh=self.up_svh,
+                    down_trellis=self.down_trellis,
+                    down_suh=self.down_suh,
+                    down_svh=self.down_svh,
+                    up_ptrs=self._exl3_up_ptrs,
+                    down_ptrs=self._exl3_down_ptrs,
+                    mixedk_bits=self._exl3_mixedk_bits,
+                    up_inv_scale_sq=self._exl3_up_inv_scale_sq,
+                    mul1=self.mul1,
+                    mcg=self.mcg,
+                )
+                routes = torch.cat([shared_partial.unsqueeze(1), routed_partial], dim=1)
+                # The collective may allocate an output as large as the packed routes.
+                del shared_partial, routed_partial
+
         if use_rs:
             # Row-sharded ReduceScatter(dim=0) cuts ring traffic by 44.4%
             # (reduce_scatter [T, K+1, H] + all_gather [T/TP, H] vs all_reduce [T, K+1, H])
