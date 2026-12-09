@@ -119,6 +119,7 @@ class TestDoctorAndRender(unittest.TestCase):
             self.assertEqual(argv[argv.index("--max-num-batched-tokens") + 1], "8192")
             self.assertIn("SPARK_ERGO_EP4_MOE=0", argv)
             self.assertIn("SPARK_ERGO_DECODE_MOE_SM121=1", argv)
+            self.assertIn("SPARK_ERGO_DSPARK_CACHE_BACKED_BLOCKS=1", argv)
             self.assertIn("SPARK_ERGO_FP8_PREFILL=1", argv)
             self.assertIn("SPARK_ERGO_FP8_RING_RS=1", argv)
             self.assertIn("SPARK_ERGO_SM121_TRITON_ATTN=1", argv)
@@ -337,6 +338,18 @@ class TestDoctorAndRender(unittest.TestCase):
         bad_ret["profiles"]["tp4-ring-exl3-250"]["prefix_cache_retention_interval"] = -1
         errs_ret = validate_cluster_config(bad_ret)
         self.assertTrue(any("prefix_cache_retention_interval" in e for e in errs_ret))
+
+        fp8_cfg = copy.deepcopy(cfg)
+        fp8_cfg["profiles"]["tp4-ring-exl3-250"]["dspark_kv_cache_dtype"] = "fp8"
+        self.assertEqual(validate_cluster_config(fp8_cfg), [])
+        fp8_argv = render_cluster_plan(fp8_cfg, self.nodes, "tp4-ring-exl3-250")[0]["argv"]
+        fp8_spec = json.loads(fp8_argv[fp8_argv.index("--speculative-config") + 1])
+        self.assertEqual(fp8_spec["kv_cache_dtype"], "fp8")
+
+        bad_dkv = copy.deepcopy(cfg)
+        bad_dkv["profiles"]["tp4-ring-exl3-250"]["dspark_kv_cache_dtype"] = "int4"
+        errs_dkv = validate_cluster_config(bad_dkv)
+        self.assertTrue(any("dspark_kv_cache_dtype" in e for e in errs_dkv))
 
     def test_default_profile_is_recommended_exl3_250(self) -> None:
         self.assertEqual(self.cfg["default_profile"], "tp4-ring-exl3-250")

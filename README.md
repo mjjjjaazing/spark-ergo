@@ -25,8 +25,8 @@ Measured live on 4× DGX Spark running [`Mia-AiLab/Ergo-1.1T-EXL3-4x-DGX-Sparks`
 | **Cold prefill (`30K`)** | **`1,945–2,007 tok/s`** (`15.01–15.49s`) | **`+68%`** over initial release (`~1,193 tok/s`, `25.3s`) |
 | **Cold prefill (`60K`)** | **`1,796–1,865 tok/s`** (`32.29–33.53s`) | Custom `sm_121a` CUDA FP8 flash prefill attention (`145 TF`) |
 | **Cold prefill (`100K`)** | **`1,803–1,846 tok/s`** (`54.06–55.36s`) | **`-37s` (`-41%`)** cold TTFT vs initial release (`91.2s`) |
-| **Cold prefill (`275K`)** | **`1,537 tok/s`** (`178.9s`) | Single-session `274,889`-token prefill cleanly inside `8 GiB/rank` KV |
-| **Warm chat (`100K` / `275K` cached prefix)** | **`0.28s` TTFT (`100K`) / `0.53s` TTFT (`275K`)** | `99.99%` same-session prefix hit; `77.6%` cross-session hit on `<32K` shared prompts (`retention_interval=8192`) |
+| **Cold prefill (`275K`)** | **`1,537–1,569 tok/s`** (`172.1–178.9s`) | Single-session `270K–275K`-token prefill cleanly inside `8 GiB/rank` KV |
+| **Warm chat (`100K` / `275K` cached prefix)** | **`0.28s` TTFT (`100K`) / `0.53–0.60s` TTFT (`275K`)** | `99.99%` same-session prefix hit; **`77–78%` cross-session hit even after `>32K`/`100K` sessions** (`3.7–5.1s` vs `17–21s` cold) |
 | **Decode (`c=1`)** | **`44.9 tok/s`** (128-tok) / **`48.5 tok/s`** (512-tok code) | **`111–113 ms/step`** (`-16%` step latency vs `133 ms` initial release) |
 | **Decode (`c=2`)** | **`56.7 tok/s`** aggregate | Continuous batching + Sparknet one-shot `ReduceScatter` |
 | **Decode (`c=4`)** | **`92.0–97.0 tok/s`** aggregate | `192 ms/step` warm, SM121 `decode_moe` v4 + `fp8_gemv_sm121` |
@@ -51,6 +51,7 @@ Measured live on 4× DGX Spark running [`Mia-AiLab/Ergo-1.1T-EXL3-4x-DGX-Sparks`
 - **Custom `sm_121a` CUDA FP8 Flash Prefill Attention (`spark_ergo/csrc/flash_prefill_fp8_sm121.cu`, `flash_prefill_fp8_sm121.py`):** Runs both `Q K^T` and `P V` on Blackwell FP8 E4M3 tensor cores (`140–145 TFLOP/s` = `82%` of GB10 peak, `1.65–1.79×` faster than Triton across `ctx=0..100K`, `0` spills) with persistent grow-only split-KV scratch and `max_splits=2`.
 - **Fused Norm+Quant+WHT v2 (`spark_ergo/csrc/fused_norm_quant_v2.cu`, `prefill_fast_ops_v2.py`):** Single-pass `FP8-b128h` residual norm + per-token FP8 quantization + shared-`up_suh` Walsh-Hadamard rotation (`0` spills), eliminating all 378 AllGather unpack launches per prefill step.
 - **Stage C N-Chunk Cross-Layer Overlap (`spark_ergo/vllm_plugin/stage_c_nchunk.py`, `ergo_exl3_model.py`):** Generalized balanced `N`-chunk cross-layer overlap hiding `wo` AllReduce and MoE ring tails behind attention compute.
+- **Hybrid KV + Cross-Session DSpark Prefix Caching (`spark_ergo/vllm_plugin/__init__.py`, `SPARK_ERGO_DSPARK_CACHE_BACKED_BLOCKS=1`):** Runs Ergo's 48 local SWA + 16 global layers on vLLM's Hybrid KV manager with isolated `--draft-kv-pool` (`711K` logical KV slots, `512K` context in `8 GiB/rank`) and caches all already-backed Pool 1 draft blocks into Pool 1's isolated LRU so fresh sessions/subagents sharing a 20K–30K system+tools prefix retain **`77–78%` prefix hits (`3.3–5.6×` faster TTFT)** even after earlier sessions exceed `32K` or `100K` tokens—at zero extra RAM and zero decode/prefill cost.
 
 See [docs/architecture.md](docs/architecture.md) for full technical details.
 

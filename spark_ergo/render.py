@@ -52,7 +52,7 @@ def build_vllm_serve_args(
         "rejection_sample_method": "block",
     }
     if is_exl3:
-        spec_cfg["kv_cache_dtype"] = "bfloat16"
+        spec_cfg["kv_cache_dtype"] = str(prof.get("dspark_kv_cache_dtype", "bfloat16"))
     if "dspark_draft_topk" in prof:
         spec_cfg["dspark_draft_topk"] = prof["dspark_draft_topk"]
     args: list[str] = [] if is_exl3 else ["vllm", "serve"]
