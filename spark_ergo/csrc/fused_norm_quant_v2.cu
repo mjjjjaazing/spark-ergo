@@ -14,6 +14,8 @@
 //     half, row amax / 240, half(h * (1 / scale)) -> E4M3 in the EXL3 K-permuted order. Bit-identical to
 //     grouped_prefill_fp8_v2 `rotate_token_shared_suh` on the same next input (see had128_x8 / permute_e4m3_x8),
 //     written straight into the tp4_v2 workspace rows (rot_fp8 [rows, h], rot_scale [rows]).
+//   M26: the FP8 next input divides by the row scale with div_rcp_rn (FMAs on one __frcp_rn, == __fdiv_rn) and is
+//   stored L2-resident (plain store): wqkv / shared_up read it right after this kernel.
 //
 // spark_ergo_fused_scaled_qk_norm_rope_kv_fp8
 //   v1 `qk_norm_rope_kv_fp8` on the raw unit-scale FP8 GEMM output of wqkv (BF16 or FP32): each value is first taken
@@ -154,6 +156,17 @@ __device__ __forceinline__ uint2 permute_e4m3_x8(const uint32_t (&h)[4], float i
                : make_uint2(e4m3x4_from_half2(q[0], s0), e4m3x4_from_half2(q[1], s1));
 }
 
+// x / s == __fdiv_rn(x, s) for finite x and a positive normal s, given inv = __frcp_rn(s) (within 1/2 ulp of 1/s).
+// q1 = q0 + (x - s q0) inv is within 1/2 ulp + O(2^-46) of x / s, so faithful; then r = x - s q1 is exact and
+// q1 + r inv rounds to RN(x / s) (Markstein's theorem). copysignf keeps __fdiv_rn's -0 for x = -0.
+// ponytail: an underflowing remainder (|x| < ~2^-100) can cost one FP32 ulp, but x / s (s >= FP8_MIN_SCALE) is then
+// far below E4M3's smallest subnormal and the E4M3 byte is the same (signed zero).
+__device__ __forceinline__ float div_rcp_rn(float x, float s, float inv) {
+    const float q0 = __fmul_rn(x, inv);
+    const float q1 = __fmaf_rn(__fmaf_rn(-s, q0, x), inv, q0);
+    return copysignf(__fmaf_rn(__fmaf_rn(-s, q1, x), inv, q1), x);
+}
+
 struct RnV2Args {
     const void* branch;
     int64_t branch_stride;  // bytes per packed branch row (FP8B128 / FP8B128H)
@@ -249,6 +262,7 @@ __global__ __launch_bounds__(THREADS) void residual_norm_fp8_v2_kernel(const RnV
 
     if (a.next_fp8 != nullptr) {  // block-uniform
         const float scale = fmaxf(__fdiv_rn(block_reduce<true>(amax, red[nred++ & 1]), FP8_MAX), FP8_MIN_SCALE);
+        const float inv = __frcp_rn(scale);
         if (tid == 0) a.next_scale[row] = scale;
         #pragma unroll
         for (int c = 0; c < CHUNKS; ++c) {
@@ -256,9 +270,10 @@ __global__ __launch_bounds__(THREADS) void residual_norm_fp8_v2_kernel(const RnV
             float f[VEC];
             unpack_bf16x8(n[c], f);
             #pragma unroll
-            for (int j = 0; j < VEC; ++j) f[j] = fminf(fmaxf(__fdiv_rn(f[j], scale), -FP8_MAX), FP8_MAX);
-            __stcs(reinterpret_cast<uint2*>(a.next_fp8 + row * H + col),
-                   make_uint2(fp8x4(f[0], f[1], f[2], f[3]), fp8x4(f[4], f[5], f[6], f[7])));
+            for (int j = 0; j < VEC; ++j) f[j] = fminf(fmaxf(div_rcp_rn(f[j], scale, inv), -FP8_MAX), FP8_MAX);
+            // Plain store: wqkv / shared_up read next_fp8 right after; __stcs would evict it from L2 first.
+            *reinterpret_cast<uint2*>(a.next_fp8 + row * H + col) =
+                make_uint2(fp8x4(f[0], f[1], f[2], f[3]), fp8x4(f[4], f[5], f[6], f[7]));
         }
     }
 

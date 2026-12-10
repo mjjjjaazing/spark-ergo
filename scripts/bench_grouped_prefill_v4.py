@@ -38,6 +38,7 @@ V4_SRC = CSRC / "grouped_prefill_fp8_v4.cu"
 DEFAULT_V4_LIB = Path("/tmp/libgrouped_prefill_fp8_v4.so")
 DEFAULT_V4_FP4_LIB = Path("/tmp/libgrouped_prefill_fp8_v4_fp4.so")
 FP4_DEFINE = "SPARK_ERGO_V4_ENABLE_FP4_MMA=1"
+HW_E2M1_DEFINE = "SPARK_ERGO_HW_E2M1=1"  # v4 as the Dockerfile builds it; v3 stays software, so parity = HW vs SW
 
 # grouped_prefill_fp8_v4.cu V4Flags / OutFmt (bits 1..32 and the out codes are v3's).
 SHARED_UP_SUH, EVICT_FIRST, BLOCK_K64, BALANCED, FINE_M, LEAD2 = 1, 2, 4, 8, 16, 32
@@ -404,6 +405,8 @@ def main(argv=None) -> int:
     parser.add_argument("--build-only", action="store_true", help="compile v3 + v4 (+ FP4) with the spill check")
     parser.add_argument("--no-build", action="store_true", help="reuse existing --v3-lib / --v4-lib / --v4-fp4-lib")
     parser.add_argument("--no-fp4", dest="fp4", action="store_false", help="skip the FP4-MMA build and variants")
+    parser.add_argument("--no-hw-e2m1", dest="hw_e2m1", action="store_false",
+                        help="build v4 with the software E2M1 encoder (default: -D" + HW_E2M1_DEFINE + ")")
     parser.add_argument("--sass", action="store_true", help="emit the SASS opcode mix of the BLOCK_M 128 tiles")
     parser.add_argument("--v3-lib", type=Path, default=v3b.DEFAULT_V3_LIB)
     parser.add_argument("--v4-lib", type=Path, default=DEFAULT_V4_LIB)
@@ -429,10 +432,11 @@ def main(argv=None) -> int:
     if not args.no_build:
         v3b.build(v3b.V3_SRC, args.v3_lib, args.exl3_ext, (f"SPARK_ERGO_V3_STAGES={args.stages}",))
         stages = f"SPARK_ERGO_V4_STAGES={args.stages}"
-        built = build_checked(V4_SRC, args.v4_lib, args.exl3_ext, (stages,))
+        hw = (HW_E2M1_DEFINE,) if args.hw_e2m1 else ()
+        built = build_checked(V4_SRC, args.v4_lib, args.exl3_ext, (stages,) + hw)
         if args.fp4:
             try:
-                built &= build_checked(V4_SRC, args.v4_fp4_lib, args.exl3_ext, (stages, FP4_DEFINE))
+                built &= build_checked(V4_SRC, args.v4_fp4_lib, args.exl3_ext, (stages, FP4_DEFINE) + hw)
             except SystemExit as err:  # the FP8 build stands alone; report and continue without FP4
                 v2b.emit({"fp4_build": "failed", "error": str(err)})
                 args.v4_fp4_lib.unlink(missing_ok=True)

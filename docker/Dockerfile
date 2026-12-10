@@ -80,7 +80,7 @@ RUN set -eu; \
         -I"$headers" -I"$torch_include" "$src/grouped_prefill_fp8_v2.cu" -o "$src/libgrouped_prefill_fp8_v2.so"; \
     nvcc -O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr -Xcompiler=-fPIC -shared \
         -I"$headers" -I"$torch_include" "$src/grouped_prefill_fp8_v3.cu" -o "$src/libgrouped_prefill_fp8_v3.so"; \
-    nvcc -O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr -Xcompiler=-fPIC -shared \
+    nvcc -O3 -std=c++17 -gencode=arch=compute_121a,code=sm_121a -DSPARK_ERGO_HW_E2M1=1 --expt-relaxed-constexpr -Xcompiler=-fPIC -shared \
         -I"$headers" -I"$torch_include" "$src/grouped_prefill_fp8_v4.cu" -o "$src/libgrouped_prefill_fp8_v4.so"; \
     nvcc -O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr -Xcompiler=-fPIC -shared \
         -I"$headers" -I"$torch_include" "$src/decode_moe_sm121.cu" -o "$src/libdecode_moe_sm121.so"; \
@@ -90,7 +90,7 @@ RUN set -eu; \
         "$src/int8_mm_sm121.cu" -o "$src/libint8_mm_sm121.so"; \
     nvcc -O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr -Xcompiler=-fPIC -shared \
         "$src/prefill_comm_kernels.cu" -o "$src/libprefill_comm_v2.so"; \
-    nvcc -O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr -Xcompiler=-fPIC -shared \
+    nvcc -O3 -std=c++17 -gencode=arch=compute_121a,code=sm_121a -DSPARK_ERGO_HW_E2M1=1 --expt-relaxed-constexpr -Xcompiler=-fPIC -shared \
         "$src/prefill_comm_kernels_v3.cu" -o "$src/libprefill_comm_v3.so"; \
     nvcc -O3 -std=c++17 -arch=sm_121a -Xcompiler=-fPIC -shared \
         "$src/prefill_rdma_ring.cu" -libverbs -lpthread -lcuda -o "$src/libprefill_rdma_ring.so"; \
