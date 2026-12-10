@@ -183,6 +183,19 @@ class _DSparkFP8LinearMethod(LinearMethodBase):
                     x_2d.contiguous(), self.w_fp8_t, self.w_scale_t, bias=bias, out_dtype=target_dtype
                 )
                 return out.reshape(*orig_shape[:-1], out.shape[-1])
+            if os.environ.get("SPARK_ERGO_SM121_INT8_MM", "0") == "1":
+                # Single pass over the INT8 weight for M > 16 (64-row slices past 64).
+                from spark_ergo.vllm_plugin.int8_mm_sm121 import (
+                    int8_mm_sm121,
+                    supports as int8_mm_supports,
+                )
+
+                x_c = x_2d.contiguous()
+                if int8_mm_supports(x_c, self.w_fp8_t, self.w_scale_t, bias):
+                    out = int8_mm_sm121(
+                        x_c, self.w_fp8_t, self.w_scale_t, bias=bias, out_dtype=target_dtype
+                    )
+                    return out.reshape(*orig_shape[:-1], out.shape[-1])
             n_out = self.w_fp8_t.shape[1]
             out = x_2d.new_empty((m_total, n_out), dtype=target_dtype)
             for i in range(0, m_total, FP8_GEMV_MAX_M):

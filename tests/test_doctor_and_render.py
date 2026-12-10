@@ -121,8 +121,11 @@ class TestDoctorAndRender(unittest.TestCase):
             self.assertIn("SPARK_ERGO_DECODE_MOE_SM121=1", argv)
             self.assertIn("SPARK_ERGO_DECODE_SHARED_MOE_OVERLAP=1", argv)
             self.assertIn("SPARK_ERGO_DSPARK_CACHE_BACKED_BLOCKS=1", argv)
+            self.assertIn("SPARK_ERGO_DSPARK_DIST_TOPK=1", argv)
+            self.assertIn("SPARK_ERGO_DSPARK_DIST_TOPK_MIN_REQS=2", argv)
             self.assertIn("SPARK_ERGO_FP8_PREFILL=1", argv)
             self.assertIn("SPARK_ERGO_FP8_RING_RS=1", argv)
+            self.assertIn("SPARK_ERGO_SM121_INT8_MM=1", argv)
             self.assertIn("SPARK_ERGO_SM121_TRITON_ATTN=1", argv)
             self.assertIn("SPARK_ERGO_SM121_TRITON_NONCAUSAL=1", argv)
             self.assertIn("SPARK_ERGO_TARGET_FP8_LM_HEAD=1", argv)
@@ -141,6 +144,7 @@ class TestDoctorAndRender(unittest.TestCase):
             spec = json.loads(argv[argv.index("--speculative-config") + 1])
             self.assertEqual(spec["model"], "/dspark")
             self.assertEqual(spec["num_speculative_tokens"], 7)
+            self.assertTrue(spec["enable_adaptive_verification"])
 
     def test_render_one_shot_env_uses_each_ranks_roce_wiring(self) -> None:
         profile = "tp4-ring-exl3-308"

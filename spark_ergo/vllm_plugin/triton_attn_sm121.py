@@ -424,8 +424,10 @@ def install_sm121_triton_attn_patch() -> None:
             meta = orig_build(self, *args, **kwargs)
             if getattr(self, "_spark_ergo_sm121_32seg", False):
                 n_seqs = int(meta.seq_lens.shape[0])
+                n_toks = getattr(meta, "num_actual_tokens", None)
                 segs = self.num_par_softmax_segments
-                meta.num_par_softmax_segments = segs if n_seqs <= 2 else min(segs, 16)
+                use_full_segs = n_seqs <= 2 or (n_toks is not None and int(n_toks) <= 9)
+                meta.num_par_softmax_segments = segs if use_full_segs else min(segs, 16)
             return meta
 
         builder_cls.__init__ = patched_init
