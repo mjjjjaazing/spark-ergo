@@ -107,8 +107,18 @@ def _sm121_fast_unified_attention(orig_fn: Any, *args: Any, **kwargs: Any) -> An
     head_size = int(q.shape[2])
     block_size = int(k.shape[1])
     causal = kwargs.get("causal", True)
+    max_seqlen_q_raw = int(kwargs["max_seqlen_q"])
+    max_3d_q = getattr(tua, "MAX_3D_QUERY_LEN", 8)
+    allow_noncausal_draft = (
+        not causal
+        and not isinstance(causal, torch.Tensor)
+        and not k_is_fp8
+        and max_seqlen_q_raw <= max_3d_q
+        and os.environ.get("SPARK_ERGO_SM121_TRITON_NONCAUSAL", "0") == "1"
+    )
 
-    # Only handle Ergo/DSpark-shaped GQA=8, D=128 plain causal attention.
+    # Only handle Ergo/DSpark-shaped GQA=8, D=128 causal attention (plus opt-in
+    # non-causal BF16/FP16 DSpark draft attention when SPARK_ERGO_SM121_TRITON_NONCAUSAL=1).
     # The non-TD tile loop gathers the block table per KV slot
     # (`seq_offset // BLOCK_SIZE`, `seq_offset % BLOCK_SIZE`), so TILE_SIZE=64
     # is exact for any BLOCK_SIZE; only `USE_TD` needs BLOCK_SIZE % TILE_SIZE == 0.
@@ -126,7 +136,7 @@ def _sm121_fast_unified_attention(orig_fn: Any, *args: Any, **kwargs: Any) -> An
         or kwargs.get("chunk_lookback", -1) >= 0
         or kwargs.get("is_batch_invariant", False)
         or isinstance(causal, torch.Tensor)
-        or not causal
+        or (not causal and not allow_noncausal_draft)
         or (k_is_fp8 and (kwargs.get("k_descale") is None or kwargs.get("v_descale") is None))
     ):
         return orig_fn(*args, **kwargs)
@@ -176,9 +186,15 @@ def _sm121_fast_unified_attention(orig_fn: Any, *args: Any, **kwargs: Any) -> An
         if local_bm in (64, 128):
             block_m = local_bm
     block_q = block_m // num_queries_per_kv
-    total_num_q_blocks = int(q_in.shape[0]) // block_q + num_seqs
+    if (
+        num_seqs == 1
+        and max_seqlen_q <= max_3d_q
+        and os.environ.get("SPARK_ERGO_SM121_TRITON_NONCAUSAL", "0") == "1"
+    ):
+        total_num_q_blocks = triton.cdiv(int(q_in.shape[0]), block_q)
+    else:
+        total_num_q_blocks = int(q_in.shape[0]) // block_q + num_seqs
 
-    max_3d_q = getattr(tua, "MAX_3D_QUERY_LEN", 8)
     use_3d = not (
         seq_threshold_3D is None
         or num_par_softmax_segments is None
@@ -227,8 +243,14 @@ def _sm121_fast_unified_attention(orig_fn: Any, *args: Any, **kwargs: Any) -> An
     # sliding layers use the exact whole-sequence split.
     window_segments = (
         use_3d
-        and max_seqlen_q == 1
         and sliding_window_val > 0
+        and (
+            max_seqlen_q == 1
+            or (
+                allow_noncausal_draft
+                and os.environ.get("SPARK_ERGO_SM121_TRITON_NONCAUSAL_WS", "1") == "1"
+            )
+        )
     )
 
     grid: tuple[int, ...] = (
@@ -276,7 +298,7 @@ def _sm121_fast_unified_attention(orig_fn: Any, *args: Any, **kwargs: Any) -> An
         USE_SOFTCAP=(softcap > 0.0),
         USE_SINKS=(sinks is not None),
         SLIDING_WINDOW=sliding_window_val,
-        USE_CAUSAL=True,
+        USE_CAUSAL=bool(causal),
         USE_PER_SEQ_CAUSAL=False,
         per_seq_causal_ptr=None,
         USE_MM_PREFIX=False,
