@@ -253,6 +253,7 @@
       "max_num_batched_tokens": 8192,
       "num_speculative_tokens": 7,
       "dspark_draft_topk": 4096,
+      "enable_adaptive_verification": true,
       "override_generation_config": {
         "temperature": 0.7,
         "top_p": 0.95
@@ -304,6 +305,8 @@
         "SPARK_ERGO_DECODE_SHARED_MOE_OVERLAP": "1",
         "SPARK_ERGO_DENSE_M2736_OPT": "1",
         "SPARK_ERGO_DSPARK_CACHE_BACKED_BLOCKS": "1",
+        "SPARK_ERGO_DSPARK_DIST_TOPK": "1",
+        "SPARK_ERGO_DSPARK_DIST_TOPK_MIN_REQS": "2",
         "SPARK_ERGO_DSPARK_FP8_LM_HEAD": "1",
         "SPARK_ERGO_EP4_MOE": "0",
         "SPARK_ERGO_EXL3_MAX_AUTOTUNE_ROWS": "64",
@@ -345,6 +348,7 @@
         "SPARK_ERGO_SM121_ATTN_PREFILL_MODE": "reverse,splitkv2",
         "SPARK_ERGO_SM121_FP8_GEMV": "1",
         "SPARK_ERGO_SM121_FP8_GEMV_MAX_M": "8",
+        "SPARK_ERGO_SM121_INT8_MM": "1",
         "SPARK_ERGO_SM121_TRITON_ATTN": "1",
         "SPARK_ERGO_SM121_TRITON_GLOBAL_TILE": "128",
         "SPARK_ERGO_SM121_TRITON_LOCAL_BM": "128",

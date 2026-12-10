@@ -119,6 +119,22 @@ def _install_dspark_cache_backed_blocks_patch() -> None:
     )
 
 
+def _install_dspark_dist_topk_patch() -> bool:
+    """Opt-in exact distributed local top-k for DSpark top-k drafting (`SPARK_ERGO_DSPARK_DIST_TOPK=1`)."""
+    from spark_ergo.vllm_plugin.dspark_dist_topk import enabled, install_dspark_dist_topk_patch
+
+    if not enabled():
+        return False
+    installed = install_dspark_dist_topk_patch()
+    if installed:
+        print(
+            "[spark-ergo] SPARK_ERGO_DSPARK_DIST_TOPK=1: "
+            "DSparkSpeculator._sample_sequential_topk -> distributed local top-k",
+            flush=True,
+        )
+    return installed
+
+
 def register() -> None:
     """Entry point invoked by vLLM via `vllm.general_plugins`."""
     try:
@@ -135,6 +151,12 @@ def register() -> None:
     install_sparknet_communicator_patch()
     install_sm121_triton_attn_patch()
     import os
+    if os.environ.get("SPARK_ERGO_SPARKNET_BATCH_SHARD_A2A", "0") == "1":
+        from spark_ergo.vllm_plugin.sparknet_batch_shard import (
+            install_sparknet_batch_shard_patch,
+        )
+
+        install_sparknet_batch_shard_patch()
     if os.environ.get("SPARK_ERGO_PREFILL_NCHUNK", "0") == "1":
         from spark_ergo.vllm_plugin.stage_c_nchunk import install_host_qsl_stash
 
@@ -142,6 +164,7 @@ def register() -> None:
     _install_nccl_high_priority_patch()
     _install_kv_alloc_cache_flush_patch()
     _install_dspark_cache_backed_blocks_patch()
+    _install_dspark_dist_topk_patch()
     install_prefill_profiler()
     install_decode_profiler()
 

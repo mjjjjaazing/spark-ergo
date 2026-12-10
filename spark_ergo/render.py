@@ -55,6 +55,8 @@ def build_vllm_serve_args(
         spec_cfg["kv_cache_dtype"] = str(prof.get("dspark_kv_cache_dtype", "bfloat16"))
     if "dspark_draft_topk" in prof:
         spec_cfg["dspark_draft_topk"] = prof["dspark_draft_topk"]
+    if prof.get("enable_adaptive_verification"):
+        spec_cfg["enable_adaptive_verification"] = True
     args: list[str] = [] if is_exl3 else ["vllm", "serve"]
     args.extend(
         [
@@ -162,6 +164,10 @@ def build_vllm_serve_args(
         args.extend(["--load-format", str(load_format)])
     if prof.get("disable_hybrid_kv_cache_manager"):
         args.append("--disable-hybrid-kv-cache-manager")
+    if prof.get("enable_batch_sharded_sampling"):
+        args.append("--enable-batch-sharded-sampling")
+    if prof.get("performance_mode"):
+        args.extend(["--performance-mode", str(prof["performance_mode"])])
     return args
 
 
@@ -277,13 +283,14 @@ def render_rank_command(
                 if subnets
                 else ""
             ),
-            SPARKNET_ROCE_ALLREDUCE_CAPACITY_BYTES="2097152",
-            SPARKNET_ROCE_ALLREDUCE_DISPATCH_MAX_BYTES=(
-                "2097152" if engine == "vllm-tilelang-exl3" else "1048576"
-            ),
-            SPARKNET_ROCE_ALLGATHER_MAX_BYTES="2097152",
             SPARKNET_ROCE_PROXY_CPU="fast",
         )
+        env.setdefault("SPARKNET_ROCE_ALLREDUCE_CAPACITY_BYTES", "2097152")
+        env.setdefault(
+            "SPARKNET_ROCE_ALLREDUCE_DISPATCH_MAX_BYTES",
+            "2097152" if engine == "vllm-tilelang-exl3" else "1048576",
+        )
+        env.setdefault("SPARKNET_ROCE_ALLGATHER_MAX_BYTES", "2097152")
         env.setdefault("SPARKNET_ROCE_TIMEOUT_MS", "10000")
     if engine == "vllm-tilelang-exl3":
         env["OMP_NUM_THREADS"] = "1"

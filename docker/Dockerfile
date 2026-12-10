@@ -87,6 +87,8 @@ RUN set -eu; \
     nvcc -O3 -std=c++17 -arch=sm_121a -Xcompiler=-fPIC -shared \
         "$src/fp8_gemv_sm121.cu" -o "$src/libfp8_gemv_sm121.so"; \
     nvcc -O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr -Xcompiler=-fPIC -shared \
+        "$src/int8_mm_sm121.cu" -o "$src/libint8_mm_sm121.so"; \
+    nvcc -O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr -Xcompiler=-fPIC -shared \
         "$src/prefill_comm_kernels.cu" -o "$src/libprefill_comm_v2.so"; \
     nvcc -O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr -Xcompiler=-fPIC -shared \
         "$src/prefill_comm_kernels_v3.cu" -o "$src/libprefill_comm_v3.so"; \
