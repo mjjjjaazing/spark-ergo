@@ -11,9 +11,11 @@
 //     ptxas "spills" of the v2 FP8B128H / INT6B64 adds).
 //   * Row kernel without a row scale processes one 16-element group at a time from prefetched raw bytes: the
 //     decoded floats of only one group are live (v2 kept the whole row in registers).
+//   * -DSPARK_ERGO_HW_E2M1=1 (M26): E2M1 encode / decode in hardware (cvt .e2m1x2, e2m1_hw.cuh) instead of the
+//     threshold / select chains, with the same bytes and values (-0 cleared on encode).
 //
 //   nvcc -O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr -Xcompiler=-fPIC -shared -Xptxas=-v \
-//        -o /tmp/libprefill_comm_v3.so spark_ergo/csrc/prefill_comm_kernels_v3.cu
+//        -DSPARK_ERGO_HW_E2M1=1 -o /tmp/libprefill_comm_v3.so spark_ergo/csrc/prefill_comm_kernels_v3.cu
 //
 // Wire layouts (h = hidden, h % 1024 == 0 keeps every row a 16-byte multiple):
 //   FP8B128   [h E4M3][h/128 FP32 scales]                       (v1, grouped_prefill_fp8.cu)
@@ -38,6 +40,8 @@
 
 #include <algorithm>
 #include <cstdint>
+
+#include "e2m1_hw.cuh"
 
 constexpr int MAX_OUTLIERS = 8;
 
@@ -131,6 +135,7 @@ __device__ __forceinline__ float e4m3_to_f32(uint32_t b) {
     return __half2float(__ushort_as_half(uint16_t(h2 & 0xffffu)));
 }
 
+#if !SPARK_ERGO_HW_E2M1
 // E2M1 {0, .5, 1, 1.5, 2, 3, 4, 6}, round-to-nearest-even on |x|, saturating; -0 is never produced.
 __device__ __forceinline__ uint32_t e2m1_encode(float x) {
     const float a = fabsf(x);
@@ -143,6 +148,39 @@ __device__ __forceinline__ float e2m1_decode(uint32_t code) {
     const uint32_t idx = code & 7u;
     const float mag = idx < 4u ? 0.5f * float(idx) : idx < 6u ? float(idx) - 2.0f : idx == 6u ? 4.0f : 6.0f;
     return (code & 8u) ? -mag : mag;
+}
+#endif
+
+// v[j] = fp32(e2m1(code j) * s) for the 16 codes of one group (element j in nibble j of c.x, then c.y).
+__device__ __forceinline__ void e2m1_decode16(uint2 c, float s, float (&v)[GROUP]) {
+#if SPARK_ERGO_HW_E2M1
+    e2m1_unpack8_hw(c.x, v);
+    e2m1_unpack8_hw(c.y, v + 8);
+    #pragma unroll
+    for (int j = 0; j < GROUP; ++j) v[j] = __fmul_rn(v[j], s);
+#else
+    #pragma unroll
+    for (int j = 0; j < GROUP; ++j) v[j] = __fmul_rn(e2m1_decode(((j < 8 ? c.x : c.y) >> (4 * (j & 7))) & 0xfu), s);
+#endif
+}
+
+// The 16 codes of e2m1(fp32(v[j] * inv)), element j in nibble j of .x, then .y.
+__device__ __forceinline__ uint2 e2m1_encode16(const float (&v)[GROUP], float inv) {
+    float q[GROUP];
+    #pragma unroll
+    for (int j = 0; j < GROUP; ++j) q[j] = __fmul_rn(v[j], inv);
+#if SPARK_ERGO_HW_E2M1
+    return make_uint2(e2m1_pack8_hw(q), e2m1_pack8_hw(q + 8));
+#else
+    uint32_t c0 = 0, c1 = 0;
+    #pragma unroll
+    for (int j = 0; j < GROUP; ++j) {
+        const uint32_t code = e2m1_encode(q[j]);
+        if (j < 8) c0 |= code << (4 * j);
+        else c1 |= code << (4 * (j - 8));
+    }
+    return make_uint2(c0, c1);
+#endif
 }
 
 __device__ __forceinline__ float bf16r(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
@@ -335,11 +373,7 @@ template <> struct Fmt<NVFP4B16> {
         return {*reinterpret_cast<const uint2*>(row + 8 * int64_t(g)), row[h / 2 + g]};
     }
     __device__ static void decode(const Raw& r, float rs, float (&v)[GROUP]) {
-        const float eff = __fmul_rn(e4m3_to_f32(r.sb), rs);
-        #pragma unroll
-        for (int j = 0; j < GROUP; ++j) {
-            v[j] = __fmul_rn(e2m1_decode(((j < 8 ? r.c.x : r.c.y) >> (4 * (j & 7))) & 0xfu), eff);
-        }
+        e2m1_decode16(r.c, __fmul_rn(e4m3_to_f32(r.sb), rs), v);
     }
     // Variable divisor and an arbitrary-mantissa reciprocal: IEEE div / rcp (NVFP4B32 is the call-free 4-bit wire).
     __device__ static void encode(uint8_t* row, int h, int g, float rs, const float (&v)[GROUP], bool valid) {
@@ -350,14 +384,7 @@ template <> struct Fmt<NVFP4B16> {
         const uint32_t sb = f32_to_e4m3(__fdiv_rn(amax, __fmul_rn(rs, 6.0f)));
         const float eff = __fmul_rn(e4m3_to_f32(sb), rs);
         const float inv = eff > 0.0f ? __frcp_rn(eff) : 0.0f;
-        uint32_t c0 = 0, c1 = 0;
-        #pragma unroll
-        for (int j = 0; j < GROUP; ++j) {
-            const uint32_t code = e2m1_encode(__fmul_rn(v[j], inv));
-            if (j < 8) c0 |= code << (4 * j);
-            else c1 |= code << (4 * (j - 8));
-        }
-        *reinterpret_cast<uint2*>(row + 8 * int64_t(g)) = make_uint2(c0, c1);
+        *reinterpret_cast<uint2*>(row + 8 * int64_t(g)) = e2m1_encode16(v, inv);
         row[h / 2 + g] = uint8_t(sb);
     }
 };
@@ -378,10 +405,7 @@ template <> struct Fmt<NVFP4B16E8> {
         return {*reinterpret_cast<const uint2*>(row + 8 * int64_t(g)), __fmul_rn(e4m3_to_f32(row[h / 2 + g]), gs)};
     }
     __device__ static void decode(const Raw& r, float, float (&v)[GROUP]) {
-        #pragma unroll
-        for (int j = 0; j < GROUP; ++j) {
-            v[j] = __fmul_rn(e2m1_decode(((j < 8 ? r.c.x : r.c.y) >> (4 * (j & 7))) & 0xfu), r.eff);
-        }
+        e2m1_decode16(r.c, r.eff, v);
     }
     __device__ static void encode(uint8_t* row, int h, int g, float, const float (&v)[GROUP], bool valid) {
         float bmax = 0.0f;
@@ -398,14 +422,7 @@ template <> struct Fmt<NVFP4B16E8> {
         const uint32_t sb = f32_to_e4m3(div_markstein(bmax, __fmul_rn(gs, 6.0f), rcp_6g));
         const float eff = __fmul_rn(e4m3_to_f32(sb), gs);
         const float inv = eff > 0.0f ? rcp_short(eff) : 0.0f;
-        uint32_t c0 = 0, c1 = 0;
-        #pragma unroll
-        for (int j = 0; j < GROUP; ++j) {
-            const uint32_t code = e2m1_encode(__fmul_rn(v[j], inv));
-            if (j < 8) c0 |= code << (4 * j);
-            else c1 |= code << (4 * (j - 8));
-        }
-        *reinterpret_cast<uint2*>(row + 8 * int64_t(g)) = make_uint2(c0, c1);
+        *reinterpret_cast<uint2*>(row + 8 * int64_t(g)) = e2m1_encode16(v, inv);
         row[h / 2 + g] = uint8_t(sb);
         if ((g & 7) == 0) row[h / 2 + h / 16 + (g >> 3)] = uint8_t(e);
         if (g == 0)  // pad bytes (h % 2048 != 0) are never read; zero them so rows are deterministic
@@ -422,10 +439,7 @@ template <> struct Fmt<NVFP4B32> {
                 __half2float(*reinterpret_cast<const __half*>(row + h / 2 + 2 * (g >> 1)))};
     }
     __device__ static void decode(const Raw& r, float, float (&v)[GROUP]) {
-        #pragma unroll
-        for (int j = 0; j < GROUP; ++j) {
-            v[j] = __fmul_rn(e2m1_decode(((j < 8 ? r.c.x : r.c.y) >> (4 * (j & 7))) & 0xfu), r.sc);
-        }
+        e2m1_decode16(r.c, r.sc, v);
     }
     __device__ static void encode(uint8_t* row, int h, int g, float, const float (&v)[GROUP], bool valid) {
         float amax = 0.0f;
@@ -436,14 +450,7 @@ template <> struct Fmt<NVFP4B32> {
         const float sc = half_scale(amax > 1e-12f ? div_markstein(amax, E2M1_MAX, RCP_6) : 1.0f, hs);
         const float inv = rcp_f16val(sc);
         if (!valid) return;
-        uint32_t c0 = 0, c1 = 0;
-        #pragma unroll
-        for (int j = 0; j < GROUP; ++j) {
-            const uint32_t code = e2m1_encode(__fmul_rn(v[j], inv));
-            if (j < 8) c0 |= code << (4 * j);
-            else c1 |= code << (4 * (j - 8));
-        }
-        *reinterpret_cast<uint2*>(row + 8 * int64_t(g)) = make_uint2(c0, c1);
+        *reinterpret_cast<uint2*>(row + 8 * int64_t(g)) = e2m1_encode16(v, inv);
         if ((g & 1) == 0) *reinterpret_cast<__half*>(row + h / 2 + 2 * (g >> 1)) = hs;
     }
 };

@@ -42,9 +42,12 @@ ODD_DIVISORS = (3, 5, 7, 15, 21, 31)  # odd parts of 6, 240, 2688, 31 and of hid
 
 # ------------------------------------------------------------------------------------------- build
 
-def build(out: Path, arch: str, min_blocks: int | None) -> bool:
-    cmd = ["nvcc", "-O3", "-std=c++17", f"-arch={arch}", "--expt-relaxed-constexpr", "-Xcompiler=-fPIC", "-shared",
-           "-Xptxas=-v", "-lineinfo", "-o", str(out), str(SRC)]
+def build(out: Path, arch: str, min_blocks: int | None, hw_e2m1: int = 1) -> bool:
+    arch_flag = (
+        f"-gencode=arch=compute_{arch[3:]},code={arch}" if arch.startswith("sm_") else f"-arch={arch}"
+    )
+    cmd = ["nvcc", "-O3", "-std=c++17", arch_flag, "--expt-relaxed-constexpr", "-Xcompiler=-fPIC", "-shared",
+           "-Xptxas=-v", "-lineinfo", f"-DSPARK_ERGO_HW_E2M1={hw_e2m1}", "-o", str(out), str(SRC)]
     if min_blocks is not None:
         cmd.insert(-3, f"-DPCV3_ROWOP_MIN_BLOCKS={min_blocks}")
     t0 = time.time()
@@ -418,6 +421,8 @@ def main() -> None:
     ap.add_argument("--lib", type=Path, default=DEFAULT_LIB)
     ap.add_argument("--arch", default="sm_121a")
     ap.add_argument("--min-blocks", type=int, help="build: -DPCV3_ROWOP_MIN_BLOCKS (default 2 in the source)")
+    ap.add_argument("--hw-e2m1", type=int, choices=(0, 1), default=1,
+                    help="build: -DSPARK_ERGO_HW_E2M1 (1 = hardware cvt .e2m1x2, as the Dockerfile builds)")
     ap.add_argument("--allow-spill", action="store_true", help="build: exit 0 even if ptxas reports a spill")
     ap.add_argument("--exhaustive", action="store_true", help="arith: every FP32 mantissa (parallel, minutes)")
     ap.add_argument("--samples", type=int, default=20000, help="arith: random mantissas per divisor")
@@ -433,7 +438,7 @@ def main() -> None:
     args = ap.parse_args()
     spilled = False
     if args.mode in ("build", "all"):
-        spilled = build(args.lib, args.arch, args.min_blocks)
+        spilled = build(args.lib, args.arch, args.min_blocks, args.hw_e2m1)
     if args.mode in ("arith", "all"):
         arith(args.exhaustive, args.samples, args.seed)
     if args.mode in ("gpu", "all"):

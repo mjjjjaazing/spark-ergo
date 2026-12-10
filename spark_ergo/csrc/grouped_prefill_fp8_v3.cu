@@ -37,6 +37,7 @@
 #include "util.h"
 #include "util.cuh"
 #include "ptx.cuh"
+#include "e2m1_hw.cuh"
 #include "quant/exl3_dq.cuh"
 #include "quant/hadamard_inner.cuh"
 
@@ -211,8 +212,12 @@ __device__ __forceinline__ void store_nvfp4b16e8_warp(
     const uint32_t sb = f32_to_e4m3(__fdiv_rn(bmax, __fmul_rn(g, 6.0f)));
     const float eff = __fmul_rn(e4m3_to_f32(sb), g);
     const float inv = eff > 0.0f ? __frcp_rn(eff) : 0.0f;
+#if SPARK_ERGO_HW_E2M1
+    const uint32_t code = e2m1_pack4_hw(__fmul_rn(x0, inv), __fmul_rn(x1, inv), __fmul_rn(x2, inv), __fmul_rn(x3, inv));
+#else
     const uint32_t code = e2m1_code(__fmul_rn(x0, inv)) | (e2m1_code(__fmul_rn(x1, inv)) << 4) |
                           (e2m1_code(__fmul_rn(x2, inv)) << 8) | (e2m1_code(__fmul_rn(x3, inv)) << 12);
+#endif
     reinterpret_cast<uint16_t*>(dst_row + (n0 >> 1))[lane] = uint16_t(code);
     if ((lane & 3) == 0) dst_row[(hidden >> 1) + (n0 >> 4) + (lane >> 2)] = uint8_t(sb);
     if (lane == 0) dst_row[(hidden >> 1) + (hidden >> 4) + (n0 >> 7)] = uint8_t(e);

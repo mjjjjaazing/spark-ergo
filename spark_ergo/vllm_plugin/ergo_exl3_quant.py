@@ -212,7 +212,9 @@ def fp8_per_token_linear_method_cls() -> type:
                         split_bounds = [(s_i, min(s_i + 2048, m)) for s_i in range(0, m, 2048)]
                         want_tsm = False
                     elif m >= 3600:
-                        want_tsm = True
+                        # M26: full cutlass_scaled_mm (sm_120) beats torch._scaled_mm by -20ms/step live
+                        # on M=4096 shared_up (8192->2048) while keeping wo/shared_down (2048->8192) on tsm.
+                        want_tsm = os.environ.get("SPARK_ERGO_DENSE_M4096_OPT", "0") != "1"
             elif (
                 split_m >= 512
                 and m > split_m

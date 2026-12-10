@@ -16,6 +16,8 @@
 //      block scales stay <= 448; B (decoded trellis, |w| < 8) needs none and is quantized per stage in registers.
 //      kind::mxf4 (UE8M0 per 32) was dropped: its emulated FP4 x FP4 dot SNR is ~13-16 dB vs ~18 dB here.
 //      Lossy: the bench reports SNR / rel L2 / cosine against v3's FP8-MMA output.
+//   4. -DSPARK_ERGO_HW_E2M1=1 (M26): store_nvfp4b16e8_warp encodes E2M1 with cvt .e2m1x2 (e2m1_hw.cuh), same bytes.
+//      v3 carries the same switch (the helper text stays shared); its Docker build stays software, the A/B baseline.
 // LEAD2 (v3 FLAG_LEAD2) is the only K-loop order: the flag bit is accepted and ignored, like BLOCK_K64 in v3.
 // Fixed: BLOCK_K 64 (3 stages; -DSPARK_ERGO_V4_STAGES=4 builds the 4-stage A/B), MAXM 128, codebook mcg, BLOCK_N 128.
 // Out formats and the NVFP4B16E8 row layout: exactly v3's (see grouped_prefill_fp8_v3.cu).
@@ -38,6 +40,7 @@
 #include "util.h"
 #include "util.cuh"
 #include "ptx.cuh"
+#include "e2m1_hw.cuh"
 #include "quant/exl3_dq.cuh"
 #include "quant/hadamard_inner.cuh"
 
@@ -239,8 +242,12 @@ __device__ __forceinline__ void store_nvfp4b16e8_warp(
     const uint32_t sb = f32_to_e4m3(__fdiv_rn(bmax, __fmul_rn(g, 6.0f)));
     const float eff = __fmul_rn(e4m3_to_f32(sb), g);
     const float inv = eff > 0.0f ? __frcp_rn(eff) : 0.0f;
+#if SPARK_ERGO_HW_E2M1
+    const uint32_t code = e2m1_pack4_hw(__fmul_rn(x0, inv), __fmul_rn(x1, inv), __fmul_rn(x2, inv), __fmul_rn(x3, inv));
+#else
     const uint32_t code = e2m1_code(__fmul_rn(x0, inv)) | (e2m1_code(__fmul_rn(x1, inv)) << 4) |
                           (e2m1_code(__fmul_rn(x2, inv)) << 8) | (e2m1_code(__fmul_rn(x3, inv)) << 12);
+#endif
     reinterpret_cast<uint16_t*>(dst_row + (n0 >> 1))[lane] = uint16_t(code);
     if ((lane & 3) == 0) dst_row[(hidden >> 1) + (n0 >> 4) + (lane >> 2)] = uint8_t(sb);
     if (lane == 0) dst_row[(hidden >> 1) + (hidden >> 4) + (n0 >> 7)] = uint8_t(e);
